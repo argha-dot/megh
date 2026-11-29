@@ -22,10 +22,15 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
   - The only async code: it runs its own tokio runtime (`block_on`); everything else stays sync.
   - Installs: `pick_depots` (Windows, 64-bit preferred, no DLC/redists), `launch_option` (exe + args from the app info), then `install::register`.
   - `megh install steam:<appid>` is the same as `megh steam install <appid>` (`parse_target`).
+- `src/steam_emu.rs`: Steam API emulator (gbe_fork); `prepare` runs on every `megh run` of a game with a `steam_app_id`.
+  - Swaps each `steam_api(64).dll` in the game folder for the emulator's; Steam's is kept as `<name>.orig`.
+  - Writes `steam_settings/` next to it: `steam_interfaces.txt` (regenerated from the original DLL), `steam_appid.txt` and `configs.user.ini` (only if missing, so hand edits stay).
+  - Games with no Steam DLL are untouched, and the emulator isn't downloaded.
+  - Warns on SteamStub exes (`.bind` PE section); it can't strip them yet.
 - steamroom comes from git main, pinned to a commit in `Cargo.toml`.
   - 0.3.0 on crates.io can't take a Steam Guard code and phone approval together (upstream #6).
   - Switch back to crates.io once 0.4.0 is published.
-- `runtimes.yml`: built-in runtime and graphics lists, compiled in via `include_str!`.
+- `runtimes.yml`: built-in runtime, graphics and `steam_emu` lists, compiled in via `include_str!`.
 - `tests/fixtures/`: test data (a real `goggame-*.info`).
 
 ## Data dir (`~/Library/Application Support/megh/`)
@@ -34,6 +39,7 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
 - `runtimes.yml`: user additions/overrides to the built-in list, matched by `id`.
 - `runtimes/<id>/`: extracted runtimes, or a symlink to an existing folder.
 - `graphics/<id>/`: extracted graphics layers (DXVK), same install flow as runtimes.
+- `steam_emu/<id>/`: the extracted Steam API emulator, same install flow.
 - `games/<slug>/`: games megh installed. Added games live elsewhere and are never deleted.
   - Steam downloads go to `games/.installing-<slug>/` first; rerunning the install resumes there.
   - Steam games keep steamroom's `.DepotDownloader/` (installed manifests), needed for future updates.
@@ -63,7 +69,9 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
   - Turning it off is just removing `graphics:`: without the override, Wine loads its builtin DLLs and ignores the copies.
 - `Read access denied for device Z:\` warnings are harmless.
 - Steam games that ship `steam_api(64).dll` fail without Steam running (e.g. Shogun Showdown: black screen).
-  - Unity's `Player.log` shows `SteamAPI_Init() failed`; DRM-free ones (Undertale) just run. Goldberg is the planned fix.
+  - Unity's `Player.log` shows `SteamAPI_Init() failed`; DRM-free ones (Undertale) just run.
+  - The fix is the gbe_fork emulator (`steam_emu.rs`); not yet confirmed on Shogun Showdown.
+  - Its saves go to `<winAppData>/GSE Saves/<appid>`; Ludusavi's Steam Cloud (`<storeUserId>`) paths are skipped.
 
 ## Conventions
 - Tests never touch `$HOME` or the network.
