@@ -201,6 +201,11 @@ pub fn logout() -> Result<()> {
     Ok(())
 }
 
+/// The logged-in account's name and Steam ID, if any.
+pub fn account() -> Result<Option<(String, u64)>> {
+    Ok(load_account(&account_path()?)?.map(|a| (a.name, a.steam_id)))
+}
+
 /// The saved account and its token.
 fn saved() -> Result<(Account, String)> {
     let account = load_account(&account_path()?)?.context("not logged in; run: megh steam login")?;

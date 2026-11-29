@@ -87,12 +87,28 @@ pub struct GraphicsSource {
     pub notes: String,
 }
 
+/// One entry in runtimes.yml's `steam_emu` list: a Steam API emulator (gbe_fork).
+#[derive(Deserialize)]
+pub struct SteamEmuSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub sha256: Option<String>,
+    /// Emulator DLLs inside the extracted archive.
+    pub x86: PathBuf,
+    pub x64: PathBuf,
+    #[serde(default)]
+    pub notes: String,
+}
+
 #[derive(Deserialize)]
 struct Config {
     #[serde(default)]
     runtimes: Vec<Source>,
     #[serde(default)]
     graphics: Vec<GraphicsSource>,
+    #[serde(default)]
+    steam_emu: Vec<SteamEmuSource>,
 }
 
 /// What `ensure` needs to fetch an entry from runtimes.yml.
@@ -115,6 +131,18 @@ impl GraphicsSource {
     fn item(&self) -> Item<'_> {
         Item { id: &self.id, name: &self.name, url: &self.url, sha256: self.sha256.as_deref(), check: &self.dir }
     }
+}
+
+impl SteamEmuSource {
+    fn item(&self) -> Item<'_> {
+        Item { id: &self.id, name: &self.name, url: &self.url, sha256: self.sha256.as_deref(), check: &self.x64 }
+    }
+}
+
+/// An installed Steam API emulator: replacements for steam_api.dll / steam_api64.dll.
+pub struct SteamEmu {
+    pub x86: PathBuf,
+    pub x64: PathBuf,
 }
 
 /// An installed graphics layer.
@@ -150,6 +178,10 @@ fn graphics_dir(id: &str) -> Result<PathBuf> {
     Ok(data_dir()?.join("graphics").join(id))
 }
 
+fn steam_emu_dir(id: &str) -> Result<PathBuf> {
+    Ok(data_dir()?.join("steam_emu").join(id))
+}
+
 /// Built-in config, with the user's runtimes.yml merged on top by id.
 fn config() -> Result<Config> {
     let mut all = parse(BUILTIN)?;
@@ -159,6 +191,7 @@ fn config() -> Result<Config> {
         let user = parse(&text).with_context(|| format!("bad {}", path.display()))?;
         merge(&mut all.runtimes, user.runtimes, |s| &s.id);
         merge(&mut all.graphics, user.graphics, |g| &g.id);
+        merge(&mut all.steam_emu, user.steam_emu, |e| &e.id);
     }
     Ok(all)
 }
@@ -219,6 +252,18 @@ pub fn graphics(id: &str) -> Result<Graphics> {
     Ok(Graphics { root: dir.join(&src.dir), dlls: src.dlls, env: src.env })
 }
 
+/// The Steam API emulator (first in the list), installed (after asking) if needed.
+pub fn steam_emu() -> Result<SteamEmu> {
+    let src = config()?
+        .steam_emu
+        .into_iter()
+        .next()
+        .context("no steam_emu entry in runtimes.yml")?;
+    let dir = steam_emu_dir(&src.id)?;
+    ensure(&src.item(), &dir)?;
+    Ok(SteamEmu { x86: dir.join(&src.x86), x64: dir.join(&src.x64) })
+}
+
 /// `megh runtimes`
 pub fn list() -> Result<()> {
     let config = config()?;
@@ -246,7 +291,16 @@ pub fn list() -> Result<()> {
             println!("    {}", g.notes);
         }
     }
-    println!("\nAdd or override runtimes and graphics in {}", user_config()?.display());
+    println!("\nSteam API emulator (used for Steam games that need Steam running):");
+    for e in config.steam_emu {
+        let installed = steam_emu_dir(&e.id)?.join(&e.x64).is_file();
+        println!("{}{}", e.id, if installed { "  (installed)" } else { "" });
+        println!("    {}", e.name);
+        if !e.notes.is_empty() {
+            println!("    {}", e.notes);
+        }
+    }
+    println!("\nAdd or override runtimes, graphics and the Steam emulator in {}", user_config()?.display());
     Ok(())
 }
 
@@ -473,6 +527,17 @@ mod tests {
             assert!(g.url.starts_with("https://"), "{} url", g.id);
             assert!(!g.dlls.is_empty(), "{} has no dlls", g.id);
             assert!(g.dlls.iter().all(|d| !d.ends_with(".dll")), "{}: names without .dll", g.id);
+        }
+    }
+
+    #[test]
+    fn builtin_steam_emu_is_valid() {
+        let all = parse(BUILTIN).unwrap().steam_emu;
+        assert!(!all.is_empty());
+        for e in &all {
+            assert_eq!(e.sha256.as_deref().unwrap_or_default().len(), 64, "{} needs a sha256", e.id);
+            assert!(e.url.starts_with("https://"), "{} url", e.id);
+            assert!(e.x86.ends_with("steam_api.dll") && e.x64.ends_with("steam_api64.dll"), "{} dlls", e.id);
         }
     }
 

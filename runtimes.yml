@@ -42,3 +42,14 @@ graphics:
       # Fast math blows out bloom/HDR into white.
       MVK_CONFIG_FAST_MATH_ENABLED: "0"
     notes: DX10/11 -> Vulkan -> MoltenVK. Tested with Sacrifices Must Be Made (32-bit Unity).
+
+# Steam API emulator, swapped in for steam_api(64).dll in Steam games at launch. The first entry is used.
+# - x86 / x64: the emulator DLLs inside the extracted archive.
+steam_emu:
+  - id: gbe-fork-2026-09-27
+    name: gbe_fork release-2026_09_27 (Goldberg Steam emulator, LGPL-3.0)
+    url: https://github.com/Detanup01/gbe_fork/releases/download/release-2026_09_27/emu-win-release-vs26.7z
+    sha256: 417b7d348652ee9c7d2609edc921154cac2c52299975f360f5b04b436ab8c243
+    x86: release/regular/x86/steam_api.dll
+    x64: release/regular/x64/steam_api64.dll
+    notes: Lets Steam games run without the Steam client.

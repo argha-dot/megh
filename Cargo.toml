@@ -12,6 +12,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 glob = "0.3.4"
 keyring = "4.2.0"
 prost = "0.14"
+# Already compiled for steamroom. Finds Steam interface versions in steam_api DLLs.
+regex = "1"
 rpassword = "7"
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "2.0.0"

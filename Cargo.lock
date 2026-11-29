@@ -1579,6 +1579,7 @@ dependencies = [
  "glob",
  "keyring",
  "prost",
+ "regex",
  "rpassword",
  "serde",
  "serde-saphyr",

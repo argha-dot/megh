@@ -4,6 +4,7 @@ mod library;
 mod runtime;
 mod saves;
 mod steam;
+mod steam_emu;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -166,6 +167,9 @@ fn main() -> Result<()> {
                 let gfx = graphics_id.as_deref().or(entry.graphics.as_deref()).map(runtime::graphics).transpose()?;
                 let prefix = launch::prefix_path(&game)?;
                 saves::backup(&game, entry, &prefix)?;
+                if let Some(app_id) = entry.steam_app_id {
+                    steam_emu::prepare(&entry.install_dir, &exe, app_id)?;
+                }
                 let all_args = [entry.args.clone(), args].concat();
                 launch::run(&rt, gfx.as_ref(), &exe, &prefix, hud, log, &all_args, &entry.env)
             } else {

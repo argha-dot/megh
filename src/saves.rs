@@ -65,15 +65,30 @@ impl FileRule {
 
 /// Save path templates for a game: the Ludusavi manifest, then the Unity fallback.
 /// - A failed manifest lookup is only a warning; the game still installs.
+/// - Steam games also get the Steam emulator's cloud save folder.
 pub fn locate(game: &Game) -> Vec<String> {
     let found = lookup(game.gog_id, game.steam_app_id, &game.name).unwrap_or_else(|e| {
         eprintln!("Warning: save lookup failed: {e:#}");
         Vec::new()
     });
-    if !found.is_empty() {
-        return found;
+    let mut found = without_steam_cloud(found);
+    if found.is_empty() {
+        found.extend(unity_saves(&game.install_dir.join(&game.exe)));
     }
-    unity_saves(&game.install_dir.join(&game.exe)).into_iter().collect()
+    if let Some(app_id) = game.steam_app_id {
+        found.push(emulator_saves(app_id));
+    }
+    found
+}
+
+/// Drops Steam Cloud paths (`<storeUserId>`): they only exist inside a real Steam install.
+fn without_steam_cloud(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|p| !p.contains("<storeUserId>")).collect()
+}
+
+/// Where gbe_fork (see steam_emu.rs) keeps a game's Steam Cloud files: %appdata%\GSE Saves\<appid>.
+fn emulator_saves(app_id: u32) -> String {
+    format!("<winAppData>/GSE Saves/{app_id}")
 }
 
 /// Unity saves to LocalLow/<company>/<product>, both named in <exe>_Data/app.info.
@@ -433,6 +448,25 @@ Empty:
         assert_eq!(find_saves(MANIFEST, None, None, "Steamy").unwrap(), ["<winAppData>/Steamy"]);
         assert!(find_saves(MANIFEST, Some(1), None, "Empty").unwrap().is_empty());
         assert!(find_saves(MANIFEST, None, None, "Unknown").unwrap().is_empty());
+    }
+
+    #[test]
+    fn steam_cloud_paths_are_dropped() {
+        let found = vec![
+            "<root>/userdata/<storeUserId>/391540/remote".to_string(),
+            "<winLocalAppData>/UNDERTALE".to_string(),
+        ];
+        assert_eq!(without_steam_cloud(found), ["<winLocalAppData>/UNDERTALE"]);
+    }
+
+    #[test]
+    fn emulator_saves_resolve_inside_the_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = fake_prefix(tmp.path(), "crossover");
+        let gse = prefix.join("drive_c/users/crossover/AppData/Roaming/GSE Saves/2084000");
+        fs::create_dir_all(&gse).unwrap();
+        let g = game(tmp.path().join("games/x"), &[]);
+        assert_eq!(resolve(&emulator_saves(2084000), &g, &prefix).unwrap(), [gse]);
     }
 
     #[test]
