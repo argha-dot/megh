@@ -1,5 +1,6 @@
 //! Steam Cloud saves: compare a game's Cloud files with this Mac, download and upload them.
-//! - Uploads never delete Cloud files; Cloud's copies of overwritten files are kept in cloud/<slug>/<timestamp>/.
+//! - Uploads delete a Cloud file only when the game deleted it here since the last sync.
+//! - Cloud's copies of overwritten or deleted files are kept in cloud/<slug>/<timestamp>/.
 //! - Auto-Cloud files are named after a Windows folder, e.g. %WinAppDataLocalLow%Company/Game/save.dat.
 //! - Files with no such folder were saved through Steam's API; the emulator keeps those in GSE Saves.
 //! - Each sync records a baseline (cloud/<slug>.yml), so a change on one side isn't mistaken for a conflict.
@@ -21,7 +22,8 @@ use steamroom::depot::AppId;
 use steamroom::generated::{
     CCloudBeginAppUploadBatchRequest, CCloudBeginAppUploadBatchResponse, CCloudClientBeginFileUploadRequest,
     CCloudClientBeginFileUploadResponse, CCloudClientCommitFileUploadRequest, CCloudClientCommitFileUploadResponse,
-    CCloudClientFileDownloadRequest, CCloudClientFileDownloadResponse, CCloudCompleteAppUploadBatchRequest,
+    CCloudClientDeleteFileRequest, CCloudClientDeleteFileResponse, CCloudClientFileDownloadRequest,
+    CCloudClientFileDownloadResponse, CCloudCompleteAppUploadBatchRequest,
     CCloudCompleteAppUploadBatchResponse, CCloudGetAppFileChangelistRequest, CCloudGetAppFileChangelistResponse,
     ClientCloudFileUploadBlockDetails,
 };
@@ -127,6 +129,8 @@ enum Status {
     CloudChanged,
     /// Only this Mac changed since the last sync.
     LocalChanged,
+    /// Deleted on this Mac since the last sync; Cloud still has that version.
+    LocalDeleted,
     /// Changed on both sides, or different with no sync to go by.
     Conflict,
     Deleted,
@@ -251,7 +255,7 @@ pub fn push_after_run(slug: &str, game: &Game, prefix: &Path) -> Result<()> {
 
     let has = |wanted: &[Status]| files.iter().filter(|f| wanted.contains(&f.status)).count();
     let cloud_side = has(&[Status::New, Status::CloudChanged, Status::Conflict]);
-    let local_side = has(&[Status::LocalChanged, Status::LocalOnly, Status::Conflict]);
+    let local_side = has(&[Status::LocalChanged, Status::LocalDeleted, Status::LocalOnly, Status::Conflict]);
     let (up, down) = sides(&files);
     let (change_number, remote) = match (local_side > 0, cloud_side > 0) {
         (false, false) => {
@@ -284,10 +288,11 @@ pub fn push_after_run(slug: &str, game: &Game, prefix: &Path) -> Result<()> {
 
 /// Files that differ, by the side that would win: (local copy goes up, Cloud copy comes down).
 fn sides(files: &[CloudFile]) -> (Vec<&CloudFile>, Vec<&CloudFile>) {
-    let pick = |wanted: [Status; 4]| files.iter().filter(|f| wanted.contains(&f.status)).collect::<Vec<_>>();
+    let pick = |wanted: &[Status]| files.iter().filter(|f| wanted.contains(&f.status)).collect::<Vec<_>>();
+    use Status::*;
     (
-        pick([Status::LocalChanged, Status::LocalOnly, Status::Conflict, Status::CloudChanged]),
-        pick([Status::New, Status::CloudChanged, Status::Conflict, Status::LocalChanged]),
+        pick(&[LocalChanged, LocalDeleted, LocalOnly, Conflict, CloudChanged]),
+        pick(&[New, CloudChanged, Conflict, LocalChanged, LocalDeleted]),
     )
 }
 
@@ -534,6 +539,7 @@ fn describe(file: &CloudFile) -> &'static str {
         Status::Same => "same",
         Status::CloudChanged => "changed on Cloud; download",
         Status::LocalChanged => "changed here; kept",
+        Status::LocalDeleted => "deleted here",
         Status::Conflict if file.local_time > file.remote.as_ref().map(|r| r.time) => "conflict (Mac newer)",
         Status::Conflict => "conflict (Cloud newer)",
         Status::Deleted => "deleted on Cloud; skipped",
@@ -571,10 +577,13 @@ fn choose_upload<'a>(slug: &str, files: &'a [CloudFile]) -> Result<Option<(Vec<&
     if pending > 0 {
         bail!("Steam Cloud has {pending} file(s) this Mac hasn't downloaded; first run: megh steam cloud {slug} --download");
     }
-    let changed: Vec<_> = files.iter().filter(|f| matches!(f.status, Status::LocalChanged | Status::LocalOnly)).collect();
+    let changed: Vec<_> = files
+        .iter()
+        .filter(|f| matches!(f.status, Status::LocalChanged | Status::LocalDeleted | Status::LocalOnly))
+        .collect();
     let conflicts: Vec<_> = files.iter().filter(|f| f.status == Status::Conflict).collect();
     if conflicts.is_empty() {
-        if !changed.is_empty() && !confirm(&format!("Upload {} file(s) to Steam Cloud?", changed.len()), true)? {
+        if !changed.is_empty() && !confirm(&format!("Send {} change(s) to Steam Cloud?", changed.len()), true)? {
             return Ok(None);
         }
         return Ok(Some((changed, Vec::new())));
@@ -630,8 +639,10 @@ fn save_baseline(path: &Path, base: &Baseline) -> Result<()> {
 
 /// The Cloud side as both sides now agree on it.
 /// - Kept-local conflicts record Cloud's version too, so the same conflict isn't asked again.
+/// - A file deleted on Cloud is recorded as "", so a later copy on this Mac counts as new.
 fn baseline(change_number: u64, remote: &[Remote]) -> Baseline {
-    let files = remote.iter().map(|r| (r.name.clone(), r.sha.clone())).collect();
+    let sha = |r: &Remote| if r.deleted { String::new() } else { r.sha.clone() };
+    let files = remote.iter().map(|r| (r.name.clone(), sha(r))).collect();
     Baseline { change_number, files }
 }
 
@@ -695,14 +706,18 @@ fn fetch_file(reply: &CCloudClientFileDownloadResponse, file: &Remote, dest: &Pa
     result.map(|()| part)
 }
 
-/// Uploads `up` in one batch, after saving Cloud's copies of the files it replaces.
+/// Sends `up` in one batch, after saving Cloud's copies of the files it replaces or deletes.
+/// - Files gone from this Mac are deleted on Cloud.
 /// - Returns Cloud's new change number and files.
 fn push(slug: &str, app_id: u32, rules: &Rules, remote: &[Remote], up: &[&CloudFile]) -> Result<(u64, Vec<Remote>)> {
     let mut sends = Vec::new();
+    let mut deletes = Vec::new();
     for file in up {
         let path = file.path.as_deref().context("no local path")?;
-        let (sha, time) = local(path)?.with_context(|| format!("{} is gone", path.display()))?;
-        sends.push(Upload { name: file.name.clone(), data: fs::read(path)?, sha, time });
+        match local(path)? {
+            Some((sha, time)) => sends.push(Upload { name: file.name.clone(), data: fs::read(path)?, sha, time }),
+            None => deletes.push(file.name.clone()),
+        }
     }
     let sizes: Vec<_> = sends.iter().map(|s| (s.name.clone(), s.data.len() as u64)).collect();
     check_limits(rules, remote, &sizes)?;
@@ -726,6 +741,7 @@ fn push(slug: &str, app_id: u32, rules: &Rules, remote: &[Remote], up: &[&CloudF
             // Not the Mac's own name: that stays private.
             machine_name: Some("megh".to_string()),
             files_to_upload: names,
+            files_to_delete: deletes.clone(),
             ..Default::default()
         };
         let batch: CCloudBeginAppUploadBatchResponse = rpc(client, "Cloud.BeginAppUploadBatch#1", &begin).await?;
@@ -736,6 +752,19 @@ fn push(slug: &str, app_id: u32, rules: &Rules, remote: &[Remote], up: &[&CloudF
                 break;
             }
         }
+        for name in &deletes {
+            if result.is_err() {
+                break;
+            }
+            let delete = CCloudClientDeleteFileRequest {
+                appid: Some(app_id),
+                filename: Some(name.clone()),
+                is_explicit_delete: Some(true),
+                upload_batch_id: Some(batch.batch_id()),
+            };
+            let sent: Result<CCloudClientDeleteFileResponse> = rpc(client, "Cloud.ClientDeleteFile#1", &delete).await;
+            result = sent.map(|_| ()).with_context(|| format!("couldn't delete {name} on Steam Cloud"));
+        }
         // EResult: 1 OK, 2 Fail.
         let complete = CCloudCompleteAppUploadBatchRequest {
             appid: Some(app_id),
@@ -744,7 +773,12 @@ fn push(slug: &str, app_id: u32, rules: &Rules, remote: &[Remote], up: &[&CloudF
         };
         let _: CCloudCompleteAppUploadBatchResponse = rpc(client, "Cloud.CompleteAppUploadBatchBlocking#1", &complete).await?;
         result?;
-        println!("Uploaded {} file(s) to Steam Cloud.", sends.len());
+        if !sends.is_empty() {
+            println!("Uploaded {} file(s) to Steam Cloud.", sends.len());
+        }
+        if !deletes.is_empty() {
+            println!("Deleted {} file(s) on Steam Cloud.", deletes.len());
+        }
         changelist(client, app_id).await
     })
 }
@@ -907,10 +941,16 @@ fn steam_api_name(stored: &str) -> String {
     out
 }
 
-/// `synced`: the file's SHA-1 at the last sync, if any.
+/// `synced`: the file's SHA-1 at the last sync, if any; "" if it was deleted on Cloud by then.
 fn status(deleted: bool, cloud: &str, local: Option<&str>, synced: Option<&str>) -> Status {
     match local {
+        // Both sides had agreed it was gone; the game has saved it again.
+        Some(_) if deleted && synced == Some("") => Status::LocalOnly,
         _ if deleted => Status::Deleted,
+        // Cloud still has what was synced: only this Mac deleted it.
+        None if synced == Some(cloud) => Status::LocalDeleted,
+        // Deleted here, changed on Cloud.
+        None if synced.is_some_and(|s| !s.is_empty()) => Status::Conflict,
         None => Status::New,
         Some(local) if local == cloud => Status::Same,
         // Cloud still has what was synced: only this Mac changed.
@@ -1076,6 +1116,21 @@ mod tests {
         assert_eq!(status(false, "new", Some("new"), Some("old")), Status::Same);
     }
 
+    #[test]
+    fn deletes_on_this_mac_are_told_apart_from_new_cloud_files() {
+        // Gone here, Cloud unchanged: deleted here, not "new on Cloud".
+        assert_eq!(status(false, "old", None, Some("old")), Status::LocalDeleted);
+        // Gone here, changed on Cloud.
+        assert_eq!(status(false, "theirs", None, Some("old")), Status::Conflict);
+        // Deleted on Cloud earlier, then made again on Cloud: new.
+        assert_eq!(status(false, "theirs", None, Some("")), Status::New);
+        // Deleted on Cloud since the last sync: left alone.
+        assert_eq!(status(true, "old", Some("old"), Some("old")), Status::Deleted);
+        // Deleted on Cloud by an earlier sync, then saved again here: goes up.
+        assert_eq!(status(true, "old", Some("mine"), Some("")), Status::LocalOnly);
+        assert_eq!(status(true, "old", None, Some("")), Status::Deleted);
+    }
+
     fn file(status: Status, time: u64, local_time: Option<u64>) -> CloudFile {
         CloudFile {
             name: "%WinAppDataLocalLow%Co/Game/save".into(),
@@ -1105,6 +1160,8 @@ mod tests {
             file(Status::New, 1, None),
             file(Status::CloudChanged, 1, Some(1)),
             file(Status::LocalChanged, 1, Some(1)),
+            // Deleted here: not brought back.
+            file(Status::LocalDeleted, 1, None),
             file(Status::Same, 1, Some(1)),
             file(Status::Deleted, 1, None),
             file(Status::LocalOnly, 1, Some(1)),
@@ -1120,6 +1177,7 @@ mod tests {
             file(Status::New, 1, None),
             file(Status::CloudChanged, 1, Some(1)),
             file(Status::LocalChanged, 1, Some(1)),
+            file(Status::LocalDeleted, 1, None),
             file(Status::LocalOnly, 1, Some(1)),
             file(Status::Conflict, 1, Some(1)),
             file(Status::Same, 1, Some(1)),
@@ -1128,8 +1186,9 @@ mod tests {
         ];
         let (up, down) = sides(&files);
         let statuses = |list: Vec<&CloudFile>| list.iter().map(|f| f.status).collect::<Vec<_>>();
-        assert_eq!(statuses(up), [Status::CloudChanged, Status::LocalChanged, Status::LocalOnly, Status::Conflict]);
-        assert_eq!(statuses(down), [Status::New, Status::CloudChanged, Status::LocalChanged, Status::Conflict]);
+        use Status::*;
+        assert_eq!(statuses(up), [CloudChanged, LocalChanged, LocalDeleted, LocalOnly, Conflict]);
+        assert_eq!(statuses(down), [New, CloudChanged, LocalChanged, LocalDeleted, Conflict]);
     }
 
     #[test]
@@ -1179,6 +1238,9 @@ mod tests {
         let base = baseline(42, &remote);
         save_baseline(&path, &base).unwrap();
         assert_eq!(load_baseline(&path).unwrap(), Some(base));
+        // Files deleted on Cloud are recorded as "".
+        let gone = Remote { deleted: true, ..remote[0].clone() };
+        assert_eq!(baseline(43, &[gone]).files.values().next().unwrap(), "");
     }
 
     #[test]

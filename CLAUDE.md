@@ -32,8 +32,10 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
     - Both changed: one whole-game question; the winner takes every differing file (`sides`).
   - `megh steam cloud <game>` lists Cloud vs this Mac; `--download` / `--upload` are manual, for testing.
   - Upload (`push`): one batch (`BeginAppUploadBatch` → per file `ClientBeginFileUpload`, curl the blocks, `ClientCommitFileUpload` → `CompleteAppUploadBatchBlocking`).
-    - Refuses while Cloud has undownloaded changes; never deletes Cloud files; checks the game's `maxnumfiles`/`quota`.
-    - Cloud's copies of replaced files are saved to `cloud/<slug>/<timestamp>/` first (not under `saves/`: `list_backups` treats every folder there as a backup).
+    - Refuses while Cloud has undownloaded changes; checks the game's `maxnumfiles`/`quota`.
+    - A file gone here that Cloud still has as last synced is "deleted here": deleted on Cloud in the batch (`ClientDeleteFile`), never downloaded back.
+    - A Cloud delete is recorded in the baseline as "", so the file saved again later uploads as new; a Cloud delete since the last sync is left alone.
+    - Cloud's copies of replaced or deleted files are saved to `cloud/<slug>/<timestamp>/` first (not under `saves/`: `list_backups` treats every folder there as a backup).
     - Keep-cloud on a conflict downloads Cloud's copy. Machine name sent is "megh", never the Mac's name.
   - A conflict is settled for the whole game (keep cloud / keep local / quit), showing both timestamps. A Cloud error never blocks a launch.
   - Cloud names are `%WinAppDataLocalLow%path/file`; `local_path` maps the token to the prefix user folder. Bare names go to the emulator's `GSE Saves/<appid>/remote/`.

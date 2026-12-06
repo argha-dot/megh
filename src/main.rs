@@ -111,7 +111,7 @@ enum SteamCommand {
         /// Download them (asks first; a conflict is settled for the whole game)
         #[arg(long)]
         download: bool,
-        /// Upload this Mac's changes (asks first; never deletes Cloud files)
+        /// Upload this Mac's changes, including files the game deleted (asks first)
         #[arg(long, conflicts_with = "download")]
         upload: bool,
     },
