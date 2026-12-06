@@ -4,6 +4,7 @@ mod library;
 mod runtime;
 mod saves;
 mod steam;
+mod steam_cloud;
 mod steam_emu;
 
 use std::io::{self, Write};
@@ -104,6 +105,8 @@ enum SteamCommand {
         #[arg(long = "runtime", value_name = "ID")]
         runtime_id: Option<String>,
     },
+    /// List an installed game's Steam Cloud files and where they'd go (read-only)
+    Cloud { game: String },
 }
 
 /// ~/Library/Application Support/megh
@@ -199,6 +202,7 @@ fn main() -> Result<()> {
                 runtime::check_rosetta()?;
                 steam::install(app_id, runtime_id.as_deref())
             }
+            SteamCommand::Cloud { game } => steam_cloud::list(&game),
         },
         Command::Saves { game, restore, refresh } => {
             let mut library = Library::load()?;

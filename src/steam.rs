@@ -210,6 +210,18 @@ pub fn account() -> Result<Option<(String, u64)>> {
     Ok(load_account(&account_path()?)?.map(|a| (a.name, a.steam_id)))
 }
 
+/// Calls one Steam service method with the saved login, e.g. "Cloud.GetAppFileChangelist#1".
+pub fn call<R: Message + Default>(method: &str, request: &impl Message) -> Result<R> {
+    let (account, token) = saved()?;
+    block_on(async {
+        let client = connect(&account, token)
+            .await
+            .context("saved login failed; run: megh steam login")?;
+        let reply = client.call_service_method(method, &request.encode_to_vec()).await?;
+        anyhow::Ok(reply.decode()?)
+    })?
+}
+
 /// The saved account and its token.
 fn saved() -> Result<(Account, String)> {
     let account = load_account(&account_path()?)?.context("not logged in; run: megh steam login")?;
