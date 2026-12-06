@@ -176,6 +176,15 @@ fn main() -> Result<()> {
                 let prefix = launch::prefix_path(&game)?;
                 saves::backup(&game, entry, &prefix)?;
                 if let Some(app_id) = entry.steam_app_id {
+                    // A Cloud problem (offline, logged out) never stops a launch.
+                    match steam_cloud::pull(&game, entry, &prefix) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            println!("Not launching.");
+                            return Ok(());
+                        }
+                        Err(e) => eprintln!("Warning: Steam Cloud check failed ({e:#}); launching anyway."),
+                    }
                     steam_emu::prepare(&entry.install_dir, &exe, app_id)?;
                 }
                 let all_args = [entry.args.clone(), args].concat();

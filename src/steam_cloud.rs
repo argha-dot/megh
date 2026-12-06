@@ -2,8 +2,11 @@
 //! - Download only for now: nothing on Steam changes.
 //! - Auto-Cloud files are named after a Windows folder, e.g. %WinAppDataLocalLow%Company/Game/save.dat.
 //! - Files with no such folder were saved through Steam's API; the emulator keeps those in GSE Saves.
-//! - Conflicts (on both sides, but different) are settled once for the whole game, like Steam does.
+//! - Each sync records a baseline (cloud/<slug>.yml), so a change on one side isn't mistaken for a conflict.
+//! - Real conflicts (changed on both sides) are settled once for the whole game, like Steam does.
+//! - The game's Auto-Cloud rules (app info `ufs`) say which local files belong to Cloud.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -12,14 +15,17 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use prost::Message;
+use serde::{Deserialize, Serialize};
 use steamroom::client::{LoggedIn, SteamClient};
+use steamroom::depot::AppId;
 use steamroom::generated::{
     CCloudClientFileDownloadRequest, CCloudClientFileDownloadResponse, CCloudGetAppFileChangelistRequest,
     CCloudGetAppFileChangelistResponse,
 };
+use steamroom::types::key_value::{KeyValue, KvValue};
 
-use crate::library::Library;
-use crate::{confirm, launch, saves, steam};
+use crate::library::{Game, Library};
+use crate::{confirm, data_dir, launch, saves, steam};
 
 /// Steam's Auto-Cloud folders, inside the prefix's Windows user folder.
 const ROOTS: [(&str, &str); 5] = [
@@ -31,6 +37,16 @@ const ROOTS: [(&str, &str); 5] = [
 ];
 const GAME_INSTALL: &str = "%GameInstall%";
 
+/// gbe_fork's renaming of characters in Steam API file names (its sanitize_file_name).
+const GBE_SWAPS: [(&str, &str); 6] = [
+    ("|", ".V_SLASH."),
+    (":", ".COLON."),
+    ("*", ".ASTERISK."),
+    ("\"", ".QUOTE."),
+    ("?", ".Q_MARK."),
+    ("%", ".PERCENT."),
+];
+
 /// The folders Cloud files map into.
 struct Dirs {
     game: PathBuf,
@@ -40,14 +56,50 @@ struct Dirs {
     remote: PathBuf,
 }
 
-/// One Cloud file and how it compares with this Mac.
-struct CloudFile {
+/// What Steam Cloud has for a game.
+struct CloudState {
+    change_number: u64,
+    files: Vec<Remote>,
+    /// Only fetched when asked for.
+    rules: Option<Rules>,
+}
+
+/// A file as Steam Cloud lists it.
+#[derive(Clone)]
+struct Remote {
     /// Full Cloud name, e.g. %WinAppDataLocalLow%Company/Game/save.dat.
     name: String,
     /// The name without its folder, as Steam lists it.
     bare: String,
     sha: String,
     time: u64,
+    /// Deleted or forgotten on Cloud.
+    deleted: bool,
+}
+
+/// The game's Auto-Cloud rules (Windows only).
+#[derive(Default, Debug, PartialEq)]
+struct Rules {
+    files: Vec<Rule>,
+    /// Bytes.
+    quota: Option<u64>,
+    max_files: Option<u64>,
+}
+
+/// One `savefiles` entry, e.g. %WinAppDataLocalLow% + MisterMorrisGames/Haiku/ + *.haiku.
+#[derive(Debug, PartialEq)]
+struct Rule {
+    token: String,
+    path: String,
+    pattern: String,
+    recursive: bool,
+}
+
+/// One file and how Cloud compares with this Mac.
+struct CloudFile {
+    name: String,
+    /// None if it's only on this Mac.
+    remote: Option<Remote>,
     local_time: Option<u64>,
     /// None if megh doesn't know where it goes.
     path: Option<PathBuf>,
@@ -58,12 +110,17 @@ struct CloudFile {
 enum Status {
     New,
     Same,
-    /// On both sides, but different.
+    /// Only Cloud changed since the last sync.
+    CloudChanged,
+    /// Only this Mac changed since the last sync.
+    LocalChanged,
+    /// Changed on both sides, or different with no sync to go by.
     Conflict,
-    /// Deleted or forgotten on Cloud.
     Deleted,
     /// A folder megh can't map.
     Unknown,
+    /// Matches the game's Cloud rules, but isn't on Cloud.
+    LocalOnly,
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,44 +130,101 @@ enum Choice {
     Quit,
 }
 
+/// What both sides last agreed on, saved in <data_dir>/cloud/<slug>.yml after each sync.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+struct Baseline {
+    change_number: u64,
+    /// Cloud name -> SHA-1.
+    files: BTreeMap<String, String>,
+}
+
 /// `megh steam cloud <slug> [--download]`
 pub fn cloud(slug: &str, download: bool) -> Result<()> {
     let library = Library::load()?;
     let game = library.games.get(slug).with_context(|| format!("'{slug}' is not installed"))?;
     let app_id = game.steam_app_id.with_context(|| format!("'{slug}' isn't a Steam game"))?;
     let prefix = launch::prefix_path(slug)?;
-    let user = launch::user_dir(&prefix).with_context(|| format!("no Wine prefix yet; run it once: megh run {slug}"))?;
-    let dirs = Dirs {
-        game: game.install_dir.clone(),
-        remote: user.join("AppData/Roaming/GSE Saves").join(app_id.to_string()).join("remote"),
-        user,
-    };
+    let dirs = dirs(slug, game, app_id, &prefix)?;
+    let base_path = baseline_path(slug)?;
+    let base = load_baseline(&base_path)?;
 
-    let files = list(app_id, &dirs)?;
-    if files.is_empty() {
+    let state = fetch(app_id, true)?;
+    let rules = state.rules.unwrap_or_default();
+    let steam_id = steam::account()?.map(|(_, id)| id);
+    let here = locals(&rules, &dirs, steam_id)?;
+    if state.files.is_empty() && here.is_empty() {
         println!("No Steam Cloud files for {} ({app_id}).", game.name);
         return Ok(());
     }
+    let files = compare(&state.files, &here, &dirs, base.as_ref())?;
     println!("{}: Steam Cloud vs this Mac", game.name);
+    println!("  Cloud rules: {}", describe_rules(&rules));
     print_table(&files);
     if !download {
         return Ok(());
     }
-    let Some(take) = choose(&files)? else {
+    let Some(take) = choose(&files, true)? else {
         println!("Cancelled.");
         return Ok(());
     };
     if take.is_empty() {
         println!("Nothing to download.");
-        return Ok(());
+    } else {
+        apply(slug, game, &prefix, app_id, &take)?;
+    }
+    save_baseline(&base_path, &baseline(state.change_number, &state.files))
+}
+
+/// Before `megh run`: downloads what changed on Cloud since the last sync.
+/// - Quiet unless something changed; asks only on a real conflict.
+/// - Returns false if the user quit at the conflict prompt.
+pub fn pull(slug: &str, game: &Game, prefix: &Path) -> Result<bool> {
+    let app_id = game.steam_app_id.with_context(|| format!("'{slug}' isn't a Steam game"))?;
+    let base_path = baseline_path(slug)?;
+    let base = load_baseline(&base_path)?;
+    let state = fetch(app_id, false)?;
+    if base.as_ref().is_some_and(|b| b.change_number == state.change_number) {
+        println!("Steam Cloud: no changes.");
+        return Ok(true);
     }
 
+    let dirs = dirs(slug, game, app_id, prefix)?;
+    let files = compare(&state.files, &BTreeMap::new(), &dirs, base.as_ref())?;
+    let busy = files.iter().any(|f| matches!(f.status, Status::New | Status::CloudChanged | Status::Conflict));
+    if busy {
+        println!("Steam Cloud vs this Mac:");
+        print_table(&files);
+    }
+    let Some(take) = choose(&files, false)? else {
+        return Ok(false);
+    };
+    if !take.is_empty() {
+        apply(slug, game, prefix, app_id, &take)?;
+    } else if !busy {
+        println!("Steam Cloud: no changes.");
+    }
+    save_baseline(&base_path, &baseline(state.change_number, &state.files))?;
+    Ok(true)
+}
+
+fn dirs(slug: &str, game: &Game, app_id: u32, prefix: &Path) -> Result<Dirs> {
+    let user = launch::user_dir(prefix).with_context(|| format!("no Wine prefix yet; run it once: megh run {slug}"))?;
+    Ok(Dirs {
+        game: game.install_dir.clone(),
+        remote: user.join("AppData/Roaming/GSE Saves").join(app_id.to_string()).join("remote"),
+        user,
+    })
+}
+
+/// Backs up, then downloads `take` and moves the files into place.
+fn apply(slug: &str, game: &Game, prefix: &Path, app_id: u32, take: &[&CloudFile]) -> Result<()> {
     let replaced: Vec<PathBuf> = take.iter().filter_map(|f| f.path.clone()).filter(|p| p.is_file()).collect();
-    saves::backup_with(slug, game, &prefix, &replaced)?;
+    saves::backup_with(slug, game, prefix, &replaced)?;
     let replies = steam::session(async |client| {
         let mut out = Vec::new();
-        for file in &take {
-            out.push(download_info(client, app_id, file).await?);
+        for file in take {
+            let remote = file.remote.as_ref().context("not on Steam Cloud")?;
+            out.push(download_info(client, app_id, remote).await?);
         }
         Ok(out)
     })?;
@@ -118,11 +232,10 @@ pub fn cloud(slug: &str, download: bool) -> Result<()> {
     // Everything is fetched first, so a failure leaves the saves as they were.
     let mut parts = Vec::new();
     for (file, reply) in take.iter().zip(&replies) {
-        let fetched = file
-            .path
-            .as_deref()
-            .context("no local path")
-            .and_then(|dest| Ok((fetch(reply, file, dest)?, dest)));
+        let fetched = match (&file.remote, file.path.as_deref()) {
+            (Some(remote), Some(dest)) => fetch_file(reply, remote, dest).map(|part| (part, dest)),
+            _ => Err(anyhow::anyhow!("not on Steam Cloud, or no local path")),
+        };
         match fetched {
             Ok(part) => parts.push(part),
             Err(e) => {
@@ -140,47 +253,185 @@ pub fn cloud(slug: &str, download: bool) -> Result<()> {
     Ok(())
 }
 
-/// The game's Cloud files, compared with this Mac.
-fn list(app_id: u32, dirs: &Dirs) -> Result<Vec<CloudFile>> {
-    let request = CCloudGetAppFileChangelistRequest { appid: Some(app_id), synced_change_number: Some(0) };
-    let reply: CCloudGetAppFileChangelistResponse = steam::call("Cloud.GetAppFileChangelist#1", &request)?;
-    reply
-        .files
+/// The game's Cloud change number and files, and with `with_rules` its Auto-Cloud rules. One login.
+fn fetch(app_id: u32, with_rules: bool) -> Result<CloudState> {
+    steam::session(async |client| {
+        let request = CCloudGetAppFileChangelistRequest { appid: Some(app_id), synced_change_number: Some(0) };
+        let reply: CCloudGetAppFileChangelistResponse = client
+            .call_service_method("Cloud.GetAppFileChangelist#1", &request.encode_to_vec())
+            .await?
+            .decode()?;
+        let rules = if with_rules {
+            Some(rules(&client.app_details(AppId(app_id)).await?.key_values))
+        } else {
+            None
+        };
+        let files = reply
+            .files
+            .iter()
+            .map(|file| {
+                let folder = file
+                    .path_prefix_index
+                    .and_then(|i| reply.path_prefixes.get(i as usize))
+                    .map_or("", String::as_str);
+                let bare = file.file_name().to_string();
+                Remote {
+                    name: format!("{folder}{bare}"),
+                    bare,
+                    sha: hex(file.sha_file()),
+                    time: file.time_stamp.unwrap_or(0),
+                    deleted: file.persist_state.unwrap_or(0) != 0,
+                }
+            })
+            .collect();
+        Ok(CloudState { change_number: reply.current_change_number.unwrap_or(0), files, rules })
+    })
+}
+
+/// The Windows `savefiles` rules and limits from the app info's `ufs` section.
+fn rules(app: &KeyValue) -> Rules {
+    let ufs = app.get("ufs");
+    let text = |kv: &KeyValue, key: &str| kv.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let number = |key: &str| ufs.and_then(|u| u.get(key)).and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+    let mut files = Vec::new();
+    if let Some(KvValue::Children(entries)) = ufs.and_then(|u| u.get("savefiles")).map(|s| &s.value) {
+        for entry in entries.values() {
+            let windows = match entry.get("platforms").map(|p| &p.value) {
+                Some(KvValue::Children(list)) => list.values().any(|p| matches!(p.as_str(), Some("Windows" | "All"))),
+                _ => true,
+            };
+            // Mac and Linux roots have no token here.
+            let Some(token) = root_token(&text(entry, "root")) else {
+                continue;
+            };
+            if windows {
+                files.push(Rule {
+                    token,
+                    path: text(entry, "path"),
+                    pattern: text(entry, "pattern"),
+                    recursive: text(entry, "recursive") == "1",
+                });
+            }
+        }
+    }
+    Rules { files, quota: number("quota"), max_files: number("maxnumfiles") }
+}
+
+/// A `ufs` root name as the Cloud name token, e.g. WinAppDataLocalLow -> %WinAppDataLocalLow%.
+fn root_token(root: &str) -> Option<String> {
+    if root.eq_ignore_ascii_case("gameinstall") {
+        return Some(GAME_INSTALL.to_string());
+    }
+    let token = format!("%{root}%");
+    ROOTS.iter().any(|(t, _)| *t == token).then_some(token)
+}
+
+fn describe_rules(rules: &Rules) -> String {
+    let mut parts: Vec<String> = rules.files.iter().map(|r| format!("{}{}{}", r.token, r.path, r.pattern)).collect();
+    if parts.is_empty() {
+        parts.push("none (only files saved through Steam's API)".to_string());
+    }
+    if let Some(max) = rules.max_files {
+        parts.push(format!("up to {max} files"));
+    }
+    if let Some(quota) = rules.quota {
+        parts.push(format!("{:.1} MB", quota as f64 / 1_000_000.0));
+    }
+    parts.join("; ")
+}
+
+/// Local files that belong to Cloud: the rules' matches plus the emulator's Steam API files.
+/// - Cloud name -> local path.
+/// - Rules with {64BitSteamID} / {Steam3AccountID} need the logged-in account.
+fn locals(rules: &Rules, dirs: &Dirs, steam_id: Option<u64>) -> Result<BTreeMap<String, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for rule in &rules.files {
+        let mut folder = rule.path.replace('\\', "/");
+        if folder.contains('{') {
+            let Some(id) = steam_id else { continue };
+            // The account ID is the Steam ID's low 32 bits.
+            folder = folder
+                .replace("{64BitSteamID}", &id.to_string())
+                .replace("{Steam3AccountID}", &(id & 0xffff_ffff).to_string());
+        }
+        if !folder.is_empty() && !folder.ends_with('/') {
+            folder.push('/');
+        }
+        let Some(dir) = root_dir(&rule.token, dirs).and_then(|root| safe_join(&root, &folder)) else {
+            continue;
+        };
+        let deep = if rule.recursive { "**/" } else { "" };
+        let pattern = format!("{}/{deep}{}", glob::Pattern::escape(&dir.to_string_lossy()), rule.pattern);
+        for path in glob::glob(&pattern)?.filter_map(Result::ok) {
+            if let (true, Ok(rel)) = (is_plain_file(&path), path.strip_prefix(&dir)) {
+                found.insert(format!("{}{folder}{}", rule.token, rel.to_string_lossy()), path);
+            }
+        }
+    }
+    let pattern = format!("{}/**/*", glob::Pattern::escape(&dirs.remote.to_string_lossy()));
+    for path in glob::glob(&pattern)?.filter_map(Result::ok) {
+        if let (true, Ok(rel)) = (is_plain_file(&path), path.strip_prefix(&dirs.remote)) {
+            found.insert(steam_api_name(&rel.to_string_lossy()), path);
+        }
+    }
+    Ok(found)
+}
+
+/// A real file, not a link or a half-downloaded part.
+fn is_plain_file(path: &Path) -> bool {
+    let part = path.extension().is_some_and(|e| e == "megh-part");
+    !part && path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+/// Cloud files compared with this Mac and the last sync; `here` adds files only on this Mac.
+fn compare(
+    remote: &[Remote],
+    here: &BTreeMap<String, PathBuf>,
+    dirs: &Dirs,
+    base: Option<&Baseline>,
+) -> Result<Vec<CloudFile>> {
+    let mut files = remote
         .iter()
-        .map(|file| {
-            let folder = file
-                .path_prefix_index
-                .and_then(|i| reply.path_prefixes.get(i as usize))
-                .map_or("", String::as_str);
-            let bare = file.file_name().to_string();
-            let name = format!("{folder}{bare}");
-            let path = local_path(&name, dirs);
-            let sha = hex(file.sha_file());
-            let here = path.as_deref().map(local).transpose()?.flatten();
-            let deleted = file.persist_state.unwrap_or(0) != 0;
+        .map(|r| {
+            let path = local_path(&r.name, dirs);
+            let mine = path.as_deref().map(local).transpose()?.flatten();
+            let synced = base.and_then(|b| b.files.get(&r.name)).map(String::as_str);
             let status = match path {
                 None => Status::Unknown,
-                Some(_) => status(deleted, &sha, here.as_ref().map(|(s, _)| s.as_str())),
+                Some(_) => status(r.deleted, &r.sha, mine.as_ref().map(|(s, _)| s.as_str()), synced),
             };
             Ok(CloudFile {
-                name,
-                bare,
-                sha,
-                time: file.time_stamp.unwrap_or(0),
-                local_time: here.map(|(_, t)| t),
+                name: r.name.clone(),
+                remote: Some(r.clone()),
+                local_time: mine.map(|(_, t)| t),
                 path,
                 status,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    for (name, path) in here {
+        if remote.iter().any(|r| &r.name == name) {
+            continue;
+        }
+        let mine = local(path)?;
+        files.push(CloudFile {
+            name: name.clone(),
+            remote: None,
+            local_time: mine.map(|(_, t)| t),
+            path: Some(path.clone()),
+            status: Status::LocalOnly,
+        });
+    }
+    Ok(files)
 }
 
 fn print_table(files: &[CloudFile]) {
     let width = files.iter().map(|f| f.name.len()).max().unwrap_or(0);
     println!("  {:width$}   {:16}   {:16}", "", "Cloud", "This Mac");
     for f in files {
+        let cloud = f.remote.as_ref().map_or_else(|| "-".to_string(), |r| date(r.time));
         let here = f.local_time.map_or_else(|| "-".to_string(), date);
-        println!("  {:width$}   {:16}   {:16}   {}", f.name, date(f.time), here, describe(f));
+        println!("  {:width$}   {:16}   {:16}   {}", f.name, cloud, here, describe(f));
     }
 }
 
@@ -188,20 +439,24 @@ fn describe(file: &CloudFile) -> &'static str {
     match file.status {
         Status::New => "download",
         Status::Same => "same",
-        Status::Conflict if file.local_time > Some(file.time) => "conflict (Mac newer)",
+        Status::CloudChanged => "changed on Cloud; download",
+        Status::LocalChanged => "changed here; kept",
+        Status::Conflict if file.local_time > file.remote.as_ref().map(|r| r.time) => "conflict (Mac newer)",
         Status::Conflict => "conflict (Cloud newer)",
         Status::Deleted => "deleted on Cloud; skipped",
         Status::Unknown => "unknown folder; skipped",
+        Status::LocalOnly => "only here",
     }
 }
 
 /// The files to download, or None to cancel.
-/// - New files always; conflicting ones only if the user keeps Cloud.
-fn choose(files: &[CloudFile]) -> Result<Option<Vec<&CloudFile>>> {
-    let new: Vec<_> = files.iter().filter(|f| f.status == Status::New).collect();
+/// - New and Cloud-changed files always; conflicting ones only if the user keeps Cloud.
+/// - `confirm_first`: ask before downloading even without a conflict.
+fn choose(files: &[CloudFile], confirm_first: bool) -> Result<Option<Vec<&CloudFile>>> {
+    let new: Vec<_> = files.iter().filter(|f| matches!(f.status, Status::New | Status::CloudChanged)).collect();
     let conflicts: Vec<_> = files.iter().filter(|f| f.status == Status::Conflict).collect();
     let keep_cloud = if conflicts.is_empty() {
-        if !new.is_empty() && !confirm(&format!("Download {} file(s)?", new.len()), true)? {
+        if confirm_first && !new.is_empty() && !confirm(&format!("Download {} file(s)?", new.len()), true)? {
             return Ok(None);
         }
         false
@@ -239,11 +494,36 @@ fn parse_choice(input: &str) -> Option<Choice> {
     }
 }
 
+fn baseline_path(slug: &str) -> Result<PathBuf> {
+    Ok(data_dir()?.join("cloud").join(format!("{slug}.yml")))
+}
+
+fn load_baseline(path: &Path) -> Result<Option<Baseline>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    Ok(Some(serde_saphyr::from_str(&text).with_context(|| format!("bad {}", path.display()))?))
+}
+
+fn save_baseline(path: &Path, base: &Baseline) -> Result<()> {
+    fs::create_dir_all(path.parent().context("bad path")?)?;
+    fs::write(path, serde_saphyr::to_string(base)?)?;
+    Ok(())
+}
+
+/// The Cloud side as both sides now agree on it.
+/// - Kept-local conflicts record Cloud's version too, so the same conflict isn't asked again.
+fn baseline(change_number: u64, remote: &[Remote]) -> Baseline {
+    let files = remote.iter().map(|r| (r.name.clone(), r.sha.clone())).collect();
+    Baseline { change_number, files }
+}
+
 /// Where to download a file from: tries the full Cloud name, then the bare one.
 async fn download_info(
     client: &SteamClient<LoggedIn>,
     app_id: u32,
-    file: &CloudFile,
+    file: &Remote,
 ) -> Result<CCloudClientFileDownloadResponse> {
     match file_url(client, app_id, &file.name).await {
         Err(e) if file.name != file.bare => file_url(client, app_id, &file.bare).await.map_err(|_| e),
@@ -263,7 +543,7 @@ async fn file_url(client: &SteamClient<LoggedIn>, app_id: u32, filename: &str) -
 
 /// Downloads a file next to `dest` as <name>.megh-part, checked against Steam's SHA-1.
 /// - Returns the part file; the caller moves it into place.
-fn fetch(reply: &CCloudClientFileDownloadResponse, file: &CloudFile, dest: &Path) -> Result<PathBuf> {
+fn fetch_file(reply: &CCloudClientFileDownloadResponse, file: &Remote, dest: &Path) -> Result<PathBuf> {
     if reply.encrypted() {
         bail!("it's encrypted on Steam Cloud");
     }
@@ -307,44 +587,63 @@ fn unzip(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The local folder for a Cloud name token.
+fn root_dir(token: &str, dirs: &Dirs) -> Option<PathBuf> {
+    if token == GAME_INSTALL {
+        return Some(dirs.game.clone());
+    }
+    ROOTS.iter().find(|(t, _)| *t == token).map(|(_, dir)| dirs.user.join(dir))
+}
+
+/// `base` + `rest`, unless `rest` would leave `base`.
+fn safe_join(base: &Path, rest: &str) -> Option<PathBuf> {
+    let rest = Path::new(rest);
+    rest.components().all(|c| matches!(c, Component::Normal(_))).then(|| base.join(rest))
+}
+
 /// Where a Cloud file goes. None for an unknown folder or a name that would leave its folder.
 fn local_path(name: &str, dirs: &Dirs) -> Option<PathBuf> {
     let name = name.replace('\\', "/");
-    let (base, rest) = if let Some(rest) = name.strip_prefix(GAME_INSTALL) {
-        (dirs.game.clone(), rest.to_string())
-    } else if name.starts_with('%') {
-        let (token, dir) = ROOTS.iter().find(|(token, _)| name.starts_with(token))?;
-        (dirs.user.join(dir), name[token.len()..].to_string())
+    let (base, rest) = if let Some(after) = name.strip_prefix('%') {
+        let end = after.find('%')? + 2;
+        (root_dir(&name[..end], dirs)?, name[end..].to_string())
     } else {
         (dirs.remote.clone(), gbe_name(&name))
     };
-    let rest = Path::new(&rest);
-    let safe = rest.components().next().is_some() && rest.components().all(|c| matches!(c, Component::Normal(_)));
-    safe.then(|| base.join(rest))
+    if rest.is_empty() {
+        return None;
+    }
+    safe_join(&base, &rest)
 }
 
-/// How gbe_fork stores a Steam API file name (its sanitize_file_name).
+/// How gbe_fork stores a Steam API file name.
 fn gbe_name(name: &str) -> String {
-    let swaps = [
-        ("|", ".V_SLASH."),
-        (":", ".COLON."),
-        ("*", ".ASTERISK."),
-        ("\"", ".QUOTE."),
-        ("?", ".Q_MARK."),
-        ("%", ".PERCENT."),
-    ];
     let mut out = name.strip_prefix("./").unwrap_or(name).to_string();
-    for (from, to) in swaps {
+    for (from, to) in GBE_SWAPS {
         out = out.replace(from, to);
     }
     out
 }
 
-fn status(deleted: bool, cloud_sha: &str, local_sha: Option<&str>) -> Status {
-    match local_sha {
+/// The Steam API file name for a file gbe_fork stored (undoes `gbe_name`).
+fn steam_api_name(stored: &str) -> String {
+    let mut out = stored.replace('\\', "/");
+    for (from, to) in GBE_SWAPS {
+        out = out.replace(to, from);
+    }
+    out
+}
+
+/// `synced`: the file's SHA-1 at the last sync, if any.
+fn status(deleted: bool, cloud: &str, local: Option<&str>, synced: Option<&str>) -> Status {
+    match local {
         _ if deleted => Status::Deleted,
         None => Status::New,
-        Some(sha) if sha == cloud_sha => Status::Same,
+        Some(local) if local == cloud => Status::Same,
+        // Cloud still has what was synced: only this Mac changed.
+        Some(_) if synced == Some(cloud) => Status::LocalChanged,
+        // This Mac still has what was synced: only Cloud changed.
+        Some(local) if synced == Some(local) => Status::CloudChanged,
         Some(_) => Status::Conflict,
     }
 }
@@ -411,22 +710,102 @@ mod tests {
         assert!(local_path("%WinAppDataRoaming%../../escape", &d).is_none());
         assert!(local_path("/etc/passwd", &d).is_none());
         assert!(local_path("%GameInstall%", &d).is_none());
+        assert!(local_path("%unterminated", &d).is_none());
     }
 
     #[test]
-    fn status_compares_hashes() {
-        assert_eq!(status(false, "aa", None), Status::New);
-        assert_eq!(status(false, "aa", Some("aa")), Status::Same);
-        assert_eq!(status(false, "aa", Some("bb")), Status::Conflict);
-        assert_eq!(status(true, "aa", Some("aa")), Status::Deleted);
+    fn steam_api_names_undo_gbe_renaming() {
+        let name = "slot:1?|*\"%.sav";
+        assert_eq!(steam_api_name(&gbe_name(name)), name);
+        assert_eq!(steam_api_name("dir/profile.sav"), "dir/profile.sav");
+    }
+
+    /// Haiku's real `ufs` section, plus a recursive rule and a Steam ID folder.
+    const UFS: &str = r#""1231880" { "ufs" {
+        "maxnumfiles" "10"
+        "quota" "10000000"
+        "savefiles" {
+            "0" { "path" "MisterMorrisGames/Haiku/" "pattern" "*.haiku" "root" "WinAppDataLocalLow" }
+            "1" { "path" "MisterMorrisGames/Haiku/" "pattern" "*.haiku" "root" "MacAppSupport" }
+            "2" { "path" "saves/{64BitSteamID}" "pattern" "*" "root" "gameinstall" "recursive" "1" }
+            "3" { "path" "linux" "pattern" "*" "root" "WinMyDocuments" "platforms" { "1" "Linux" } }
+        }
+    } }"#;
+
+    #[test]
+    fn rules_keep_windows_entries_and_limits() {
+        let r = rules(&KeyValue::from_text(UFS).unwrap());
+        assert_eq!(r.max_files, Some(10));
+        assert_eq!(r.quota, Some(10_000_000));
+        let names: Vec<_> = r.files.iter().map(|f| format!("{}{}{}", f.token, f.path, f.pattern)).collect();
+        assert_eq!(names, ["%WinAppDataLocalLow%MisterMorrisGames/Haiku/*.haiku", "%GameInstall%saves/{64BitSteamID}*"]);
+        assert!(r.files[1].recursive);
+        assert_eq!(rules(&KeyValue::from_text(r#""1" { "common" { } }"#).unwrap()), Rules::default());
+    }
+
+    fn write(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+
+    #[test]
+    fn locals_follow_the_rules_and_the_emulator_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Dirs {
+            game: tmp.path().join("game"),
+            user: tmp.path().join("user"),
+            remote: tmp.path().join("remote"),
+        };
+        write(&d.user.join("AppData/LocalLow/MisterMorrisGames/Haiku/001.haiku"));
+        write(&d.user.join("AppData/LocalLow/MisterMorrisGames/Haiku/Player.log"));
+        write(&d.user.join("AppData/LocalLow/MisterMorrisGames/Haiku/002.haiku.megh-part"));
+        write(&d.game.join("saves/76561197960287930/deep/slot1"));
+        write(&d.remote.join("slot.COLON.1.sav"));
+
+        let r = rules(&KeyValue::from_text(UFS).unwrap());
+        let found = locals(&r, &d, Some(76561197960287930)).unwrap();
+        let names: Vec<_> = found.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "%GameInstall%saves/76561197960287930/deep/slot1",
+                "%WinAppDataLocalLow%MisterMorrisGames/Haiku/001.haiku",
+                "slot:1.sav",
+            ]
+        );
+        // Without an account, Steam ID folders are skipped.
+        assert_eq!(locals(&r, &d, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn status_without_a_sync_compares_hashes() {
+        assert_eq!(status(false, "aa", None, None), Status::New);
+        assert_eq!(status(false, "aa", Some("aa"), None), Status::Same);
+        assert_eq!(status(false, "aa", Some("bb"), None), Status::Conflict);
+        assert_eq!(status(true, "aa", Some("aa"), None), Status::Deleted);
+    }
+
+    #[test]
+    fn status_uses_the_last_sync_to_find_the_changed_side() {
+        // Synced "old"; then one side changed.
+        assert_eq!(status(false, "old", Some("mine"), Some("old")), Status::LocalChanged);
+        assert_eq!(status(false, "theirs", Some("old"), Some("old")), Status::CloudChanged);
+        // Both changed: a real conflict.
+        assert_eq!(status(false, "theirs", Some("mine"), Some("old")), Status::Conflict);
+        // Both changed to the same thing.
+        assert_eq!(status(false, "new", Some("new"), Some("old")), Status::Same);
     }
 
     fn file(status: Status, time: u64, local_time: Option<u64>) -> CloudFile {
         CloudFile {
             name: "%WinAppDataLocalLow%Co/Game/save".into(),
-            bare: "save".into(),
-            sha: "aa".into(),
-            time,
+            remote: Some(Remote {
+                name: "%WinAppDataLocalLow%Co/Game/save".into(),
+                bare: "save".into(),
+                sha: "aa".into(),
+                time,
+                deleted: false,
+            }),
             local_time,
             path: Some(PathBuf::from("/x")),
             status,
@@ -437,6 +816,38 @@ mod tests {
     fn conflicts_say_which_side_is_newer() {
         assert_eq!(describe(&file(Status::Conflict, 100, Some(200))), "conflict (Mac newer)");
         assert_eq!(describe(&file(Status::Conflict, 200, Some(100))), "conflict (Cloud newer)");
+    }
+
+    #[test]
+    fn without_conflicts_cloud_changes_download_and_local_ones_stay() {
+        let files = [
+            file(Status::New, 1, None),
+            file(Status::CloudChanged, 1, Some(1)),
+            file(Status::LocalChanged, 1, Some(1)),
+            file(Status::Same, 1, Some(1)),
+            file(Status::Deleted, 1, None),
+            file(Status::LocalOnly, 1, Some(1)),
+        ];
+        let take = choose(&files, false).unwrap().unwrap();
+        let picked: Vec<_> = take.iter().map(|f| f.status).collect();
+        assert_eq!(picked, [Status::New, Status::CloudChanged]);
+    }
+
+    #[test]
+    fn baseline_round_trips_through_yaml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cloud/haiku.yml");
+        assert!(load_baseline(&path).unwrap().is_none());
+        let remote = [Remote {
+            name: "%WinAppDataLocalLow%MisterMorrisGames/Haiku/001.haiku".into(),
+            bare: "001.haiku".into(),
+            sha: "aa".into(),
+            time: 1,
+            deleted: false,
+        }];
+        let base = baseline(42, &remote);
+        save_baseline(&path, &base).unwrap();
+        assert_eq!(load_baseline(&path).unwrap(), Some(base));
     }
 
     #[test]
