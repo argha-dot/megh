@@ -111,6 +111,9 @@ enum SteamCommand {
         /// Download them (asks first; a conflict is settled for the whole game)
         #[arg(long)]
         download: bool,
+        /// Upload this Mac's changes (asks first; never deletes Cloud files)
+        #[arg(long, conflicts_with = "download")]
+        upload: bool,
     },
 }
 
@@ -188,7 +191,17 @@ fn main() -> Result<()> {
                     steam_emu::prepare(&entry.install_dir, &exe, app_id)?;
                 }
                 let all_args = [entry.args.clone(), args].concat();
-                launch::run(&rt, gfx.as_ref(), &exe, &prefix, hud, log, &all_args, &entry.env)
+                let result = launch::run(&rt, gfx.as_ref(), &exe, &prefix, hud, log, &all_args, &entry.env);
+                if entry.steam_app_id.is_some() {
+                    // Saves are uploaded even after an error exit: Wine games often exit oddly.
+                    // Waits for every process in the prefix, so the game has finished writing them.
+                    let synced = launch::wine_server_wait(&rt, &prefix)
+                        .and_then(|()| steam_cloud::push_after_run(&game, entry, &prefix));
+                    if let Err(e) = synced {
+                        eprintln!("Warning: Steam Cloud upload failed ({e:#}); the saves are still on this Mac.");
+                    }
+                }
+                result
             } else {
                 // A bare exe path: prefix named after the game's folder.
                 let exe = PathBuf::from(&game);
@@ -216,7 +229,7 @@ fn main() -> Result<()> {
                 runtime::check_rosetta()?;
                 steam::install(app_id, runtime_id.as_deref())
             }
-            SteamCommand::Cloud { game, download } => steam_cloud::cloud(&game, download),
+            SteamCommand::Cloud { game, download, upload } => steam_cloud::cloud(&game, download, upload),
         },
         Command::Saves { game, restore, refresh } => {
             let mut library = Library::load()?;

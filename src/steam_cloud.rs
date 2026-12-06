@@ -1,5 +1,5 @@
-//! Steam Cloud saves: compare a game's Cloud files with this Mac, and download them.
-//! - Download only for now: nothing on Steam changes.
+//! Steam Cloud saves: compare a game's Cloud files with this Mac, download and upload them.
+//! - Uploads never delete Cloud files; Cloud's copies of overwritten files are kept in cloud/<slug>/<timestamp>/.
 //! - Auto-Cloud files are named after a Windows folder, e.g. %WinAppDataLocalLow%Company/Game/save.dat.
 //! - Files with no such folder were saved through Steam's API; the emulator keeps those in GSE Saves.
 //! - Each sync records a baseline (cloud/<slug>.yml), so a change on one side isn't mistaken for a conflict.
@@ -10,17 +10,20 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use steamroom::client::{LoggedIn, SteamClient};
 use steamroom::depot::AppId;
 use steamroom::generated::{
-    CCloudClientFileDownloadRequest, CCloudClientFileDownloadResponse, CCloudGetAppFileChangelistRequest,
-    CCloudGetAppFileChangelistResponse,
+    CCloudBeginAppUploadBatchRequest, CCloudBeginAppUploadBatchResponse, CCloudClientBeginFileUploadRequest,
+    CCloudClientBeginFileUploadResponse, CCloudClientCommitFileUploadRequest, CCloudClientCommitFileUploadResponse,
+    CCloudClientFileDownloadRequest, CCloudClientFileDownloadResponse, CCloudCompleteAppUploadBatchRequest,
+    CCloudCompleteAppUploadBatchResponse, CCloudGetAppFileChangelistRequest, CCloudGetAppFileChangelistResponse,
+    ClientCloudFileUploadBlockDetails,
 };
 use steamroom::types::key_value::{KeyValue, KvValue};
 
@@ -73,8 +76,18 @@ struct Remote {
     bare: String,
     sha: String,
     time: u64,
+    /// Bytes.
+    size: u64,
     /// Deleted or forgotten on Cloud.
     deleted: bool,
+}
+
+/// A local file on its way to Cloud.
+struct Upload {
+    name: String,
+    data: Vec<u8>,
+    sha: String,
+    time: u64,
 }
 
 /// The game's Auto-Cloud rules (Windows only).
@@ -138,8 +151,8 @@ struct Baseline {
     files: BTreeMap<String, String>,
 }
 
-/// `megh steam cloud <slug> [--download]`
-pub fn cloud(slug: &str, download: bool) -> Result<()> {
+/// `megh steam cloud <slug> [--download | --upload]`
+pub fn cloud(slug: &str, download: bool, upload: bool) -> Result<()> {
     let library = Library::load()?;
     let game = library.games.get(slug).with_context(|| format!("'{slug}' is not installed"))?;
     let app_id = game.steam_app_id.with_context(|| format!("'{slug}' isn't a Steam game"))?;
@@ -160,6 +173,22 @@ pub fn cloud(slug: &str, download: bool) -> Result<()> {
     println!("{}: Steam Cloud vs this Mac", game.name);
     println!("  Cloud rules: {}", describe_rules(&rules));
     print_table(&files);
+    if upload {
+        let Some((up, down)) = choose_upload(slug, &files)? else {
+            println!("Cancelled.");
+            return Ok(());
+        };
+        if !down.is_empty() {
+            apply(slug, game, &prefix, app_id, &down)?;
+        }
+        let (change_number, remote) = if up.is_empty() {
+            println!("Nothing to upload.");
+            (state.change_number, state.files)
+        } else {
+            push(slug, app_id, &rules, &state.files, &up)?
+        };
+        return save_baseline(&base_path, &baseline(change_number, &remote));
+    }
     if !download {
         return Ok(());
     }
@@ -205,6 +234,61 @@ pub fn pull(slug: &str, game: &Game, prefix: &Path) -> Result<bool> {
     }
     save_baseline(&base_path, &baseline(state.change_number, &state.files))?;
     Ok(true)
+}
+
+/// After `megh run`: uploads what the game saved.
+/// - Quiet unless something changed; asks only if Cloud changed too (another device played meanwhile).
+pub fn push_after_run(slug: &str, game: &Game, prefix: &Path) -> Result<()> {
+    let app_id = game.steam_app_id.with_context(|| format!("'{slug}' isn't a Steam game"))?;
+    let dirs = dirs(slug, game, app_id, prefix)?;
+    let base_path = baseline_path(slug)?;
+    let base = load_baseline(&base_path)?;
+    let state = fetch(app_id, true)?;
+    let rules = state.rules.unwrap_or_default();
+    let steam_id = steam::account()?.map(|(_, id)| id);
+    let here = locals(&rules, &dirs, steam_id)?;
+    let files = compare(&state.files, &here, &dirs, base.as_ref())?;
+
+    let has = |wanted: &[Status]| files.iter().filter(|f| wanted.contains(&f.status)).count();
+    let cloud_side = has(&[Status::New, Status::CloudChanged, Status::Conflict]);
+    let local_side = has(&[Status::LocalChanged, Status::LocalOnly, Status::Conflict]);
+    let (up, down) = sides(&files);
+    let (change_number, remote) = match (local_side > 0, cloud_side > 0) {
+        (false, false) => {
+            println!("Steam Cloud: up to date.");
+            return Ok(());
+        }
+        (false, true) => {
+            println!("Steam Cloud changed while you played; it'll download on the next run.");
+            return Ok(());
+        }
+        (true, false) => push(slug, app_id, &rules, &state.files, &up)?,
+        (true, true) => {
+            println!("Steam Cloud changed while you played:");
+            print_table(&files);
+            match ask_conflict(cloud_side)? {
+                Choice::Local => push(slug, app_id, &rules, &state.files, &up)?,
+                Choice::Cloud => {
+                    apply(slug, game, prefix, app_id, &down)?;
+                    (state.change_number, state.files)
+                }
+                Choice::Quit => {
+                    println!("Left both sides as they are.");
+                    return Ok(());
+                }
+            }
+        }
+    };
+    save_baseline(&base_path, &baseline(change_number, &remote))
+}
+
+/// Files that differ, by the side that would win: (local copy goes up, Cloud copy comes down).
+fn sides(files: &[CloudFile]) -> (Vec<&CloudFile>, Vec<&CloudFile>) {
+    let pick = |wanted: [Status; 4]| files.iter().filter(|f| wanted.contains(&f.status)).collect::<Vec<_>>();
+    (
+        pick([Status::LocalChanged, Status::LocalOnly, Status::Conflict, Status::CloudChanged]),
+        pick([Status::New, Status::CloudChanged, Status::Conflict, Status::LocalChanged]),
+    )
 }
 
 fn dirs(slug: &str, game: &Game, app_id: u32, prefix: &Path) -> Result<Dirs> {
@@ -256,36 +340,45 @@ fn apply(slug: &str, game: &Game, prefix: &Path, app_id: u32, take: &[&CloudFile
 /// The game's Cloud change number and files, and with `with_rules` its Auto-Cloud rules. One login.
 fn fetch(app_id: u32, with_rules: bool) -> Result<CloudState> {
     steam::session(async |client| {
-        let request = CCloudGetAppFileChangelistRequest { appid: Some(app_id), synced_change_number: Some(0) };
-        let reply: CCloudGetAppFileChangelistResponse = client
-            .call_service_method("Cloud.GetAppFileChangelist#1", &request.encode_to_vec())
-            .await?
-            .decode()?;
+        let (change_number, files) = changelist(client, app_id).await?;
         let rules = if with_rules {
             Some(rules(&client.app_details(AppId(app_id)).await?.key_values))
         } else {
             None
         };
-        let files = reply
-            .files
-            .iter()
-            .map(|file| {
-                let folder = file
-                    .path_prefix_index
-                    .and_then(|i| reply.path_prefixes.get(i as usize))
-                    .map_or("", String::as_str);
-                let bare = file.file_name().to_string();
-                Remote {
-                    name: format!("{folder}{bare}"),
-                    bare,
-                    sha: hex(file.sha_file()),
-                    time: file.time_stamp.unwrap_or(0),
-                    deleted: file.persist_state.unwrap_or(0) != 0,
-                }
-            })
-            .collect();
-        Ok(CloudState { change_number: reply.current_change_number.unwrap_or(0), files, rules })
+        Ok(CloudState { change_number, files, rules })
     })
+}
+
+/// The game's Cloud change number and files.
+async fn changelist(client: &SteamClient<LoggedIn>, app_id: u32) -> Result<(u64, Vec<Remote>)> {
+    let request = CCloudGetAppFileChangelistRequest { appid: Some(app_id), synced_change_number: Some(0) };
+    let reply: CCloudGetAppFileChangelistResponse = rpc(client, "Cloud.GetAppFileChangelist#1", &request).await?;
+    let files = reply
+        .files
+        .iter()
+        .map(|file| {
+            let folder = file
+                .path_prefix_index
+                .and_then(|i| reply.path_prefixes.get(i as usize))
+                .map_or("", String::as_str);
+            let bare = file.file_name().to_string();
+            Remote {
+                name: format!("{folder}{bare}"),
+                bare,
+                sha: hex(file.sha_file()),
+                time: file.time_stamp.unwrap_or(0),
+                size: file.raw_file_size().into(),
+                deleted: file.persist_state.unwrap_or(0) != 0,
+            }
+        })
+        .collect();
+    Ok((reply.current_change_number.unwrap_or(0), files))
+}
+
+/// One Steam service call.
+async fn rpc<T: Message + Default>(client: &SteamClient<LoggedIn>, method: &str, request: &impl Message) -> Result<T> {
+    Ok(client.call_service_method(method, &request.encode_to_vec()).await?.decode()?)
 }
 
 /// The Windows `savefiles` rules and limits from the app info's `ufs` section.
@@ -470,6 +563,29 @@ fn choose(files: &[CloudFile], confirm_first: bool) -> Result<Option<Vec<&CloudF
     Ok(Some(new.into_iter().chain(conflicts.into_iter().filter(|_| keep_cloud)).collect()))
 }
 
+/// For `--upload`: (files to upload, conflicting files to download instead), or None to cancel.
+/// - Changed-here and only-here files go up; conflicts follow the whole-game choice.
+/// - Refuses while Cloud has changes this Mac hasn't downloaded, so nothing newer is overwritten.
+fn choose_upload<'a>(slug: &str, files: &'a [CloudFile]) -> Result<Option<(Vec<&'a CloudFile>, Vec<&'a CloudFile>)>> {
+    let pending = files.iter().filter(|f| matches!(f.status, Status::New | Status::CloudChanged)).count();
+    if pending > 0 {
+        bail!("Steam Cloud has {pending} file(s) this Mac hasn't downloaded; first run: megh steam cloud {slug} --download");
+    }
+    let changed: Vec<_> = files.iter().filter(|f| matches!(f.status, Status::LocalChanged | Status::LocalOnly)).collect();
+    let conflicts: Vec<_> = files.iter().filter(|f| f.status == Status::Conflict).collect();
+    if conflicts.is_empty() {
+        if !changed.is_empty() && !confirm(&format!("Upload {} file(s) to Steam Cloud?", changed.len()), true)? {
+            return Ok(None);
+        }
+        return Ok(Some((changed, Vec::new())));
+    }
+    Ok(match ask_conflict(conflicts.len())? {
+        Choice::Local => Some((changed.into_iter().chain(conflicts).collect(), Vec::new())),
+        Choice::Cloud => Some((changed, conflicts)),
+        Choice::Quit => None,
+    })
+}
+
 /// Asks until it gets an answer; there's no default, so a stray Enter can't pick a side.
 fn ask_conflict(count: usize) -> Result<Choice> {
     loop {
@@ -579,6 +695,163 @@ fn fetch_file(reply: &CCloudClientFileDownloadResponse, file: &Remote, dest: &Pa
     result.map(|()| part)
 }
 
+/// Uploads `up` in one batch, after saving Cloud's copies of the files it replaces.
+/// - Returns Cloud's new change number and files.
+fn push(slug: &str, app_id: u32, rules: &Rules, remote: &[Remote], up: &[&CloudFile]) -> Result<(u64, Vec<Remote>)> {
+    let mut sends = Vec::new();
+    for file in up {
+        let path = file.path.as_deref().context("no local path")?;
+        let (sha, time) = local(path)?.with_context(|| format!("{} is gone", path.display()))?;
+        sends.push(Upload { name: file.name.clone(), data: fs::read(path)?, sha, time });
+    }
+    let sizes: Vec<_> = sends.iter().map(|s| (s.name.clone(), s.data.len() as u64)).collect();
+    check_limits(rules, remote, &sizes)?;
+    let replaced: Vec<&Remote> = up.iter().filter_map(|f| f.remote.as_ref()).filter(|r| !r.deleted).collect();
+    let snapshot = data_dir()?.join("cloud").join(slug).join(stamp()?);
+
+    steam::session(async |client| {
+        for remote in &replaced {
+            let dest = snapshot_path(&snapshot, &remote.name).with_context(|| format!("bad Cloud name {}", remote.name))?;
+            let reply = download_info(client, app_id, remote).await?;
+            let part = fetch_file(&reply, remote, &dest).with_context(|| format!("couldn't save Cloud's copy of {}", remote.name))?;
+            fs::rename(part, &dest)?;
+        }
+        if !replaced.is_empty() {
+            println!("Saved Cloud's copies to {}", snapshot.display());
+        }
+
+        let names = sends.iter().map(|s| s.name.clone()).collect();
+        let begin = CCloudBeginAppUploadBatchRequest {
+            appid: Some(app_id),
+            // Not the Mac's own name: that stays private.
+            machine_name: Some("megh".to_string()),
+            files_to_upload: names,
+            ..Default::default()
+        };
+        let batch: CCloudBeginAppUploadBatchResponse = rpc(client, "Cloud.BeginAppUploadBatch#1", &begin).await?;
+        let mut result = Ok(());
+        for send in &sends {
+            result = send_file(client, app_id, batch.batch_id(), send).await.with_context(|| format!("couldn't upload {}", send.name));
+            if result.is_err() {
+                break;
+            }
+        }
+        // EResult: 1 OK, 2 Fail.
+        let complete = CCloudCompleteAppUploadBatchRequest {
+            appid: Some(app_id),
+            batch_id: Some(batch.batch_id()),
+            batch_eresult: Some(if result.is_ok() { 1 } else { 2 }),
+        };
+        let _: CCloudCompleteAppUploadBatchResponse = rpc(client, "Cloud.CompleteAppUploadBatchBlocking#1", &complete).await?;
+        result?;
+        println!("Uploaded {} file(s) to Steam Cloud.", sends.len());
+        changelist(client, app_id).await
+    })
+}
+
+/// One file: Steam says where to send it, then is told whether it worked.
+async fn send_file(client: &SteamClient<LoggedIn>, app_id: u32, batch_id: u64, file: &Upload) -> Result<()> {
+    let size = u32::try_from(file.data.len()).context("file too big")?;
+    let sha = unhex(&file.sha)?;
+    let begin = CCloudClientBeginFileUploadRequest {
+        appid: Some(app_id),
+        file_size: Some(size),
+        raw_file_size: Some(size),
+        file_sha: Some(sha.clone()),
+        time_stamp: Some(file.time),
+        filename: Some(file.name.clone()),
+        can_encrypt: Some(false),
+        upload_batch_id: Some(batch_id),
+        ..Default::default()
+    };
+    let reply: CCloudClientBeginFileUploadResponse = rpc(client, "Cloud.ClientBeginFileUpload#1", &begin).await?;
+    let sent = if reply.encrypt_file() {
+        Err(anyhow!("Steam wants it encrypted"))
+    } else {
+        reply.block_requests.iter().try_for_each(|block| send_block(block, &file.data))
+    };
+    let commit = CCloudClientCommitFileUploadRequest {
+        transfer_succeeded: Some(sent.is_ok()),
+        appid: Some(app_id),
+        file_sha: Some(sha),
+        filename: Some(file.name.clone()),
+    };
+    let committed: CCloudClientCommitFileUploadResponse = rpc(client, "Cloud.ClientCommitFileUpload#1", &commit).await?;
+    sent?;
+    if !committed.file_committed() {
+        bail!("Steam didn't accept it");
+    }
+    Ok(())
+}
+
+/// Sends one block of a file with curl, as Steam asks.
+fn send_block(block: &ClientCloudFileUploadBlockDetails, data: &[u8]) -> Result<()> {
+    // Steam's EHTTPMethod.
+    let method = match block.http_method() {
+        3 => "POST",
+        4 => "PUT",
+        other => bail!("unexpected upload method {other}"),
+    };
+    let body = match &block.explicit_body_data {
+        Some(body) => body.as_slice(),
+        None => {
+            let start = usize::try_from(block.block_offset())?;
+            data.get(start..start + block.block_length() as usize).context("upload block is outside the file")?
+        }
+    };
+    let scheme = if block.use_https() { "https" } else { "http" };
+    let url = format!("{scheme}://{}/{}", block.url_host(), block.url_path().trim_start_matches('/'));
+    let mut curl = Command::new("curl");
+    curl.args(["--fail", "-s", "-X", method, "--data-binary", "@-"]);
+    for header in &block.request_headers {
+        curl.arg("-H").arg(format!("{}: {}", header.name(), header.value()));
+    }
+    // curl's own form Content-Type would be wrong; send none unless Steam gave one.
+    if !block.request_headers.iter().any(|h| h.name().eq_ignore_ascii_case("content-type")) {
+        curl.args(["-H", "Content-Type:"]);
+    }
+    let mut child = curl.arg(&url).stdin(Stdio::piped()).spawn()?;
+    child.stdin.take().context("no stdin for curl")?.write_all(body)?;
+    if !child.wait()?.success() {
+        bail!("upload failed");
+    }
+    Ok(())
+}
+
+/// Refuses an upload that would take the game over its Cloud file count or size limit.
+/// - `uploads`: (Cloud name, bytes); a name already on Cloud replaces that file.
+fn check_limits(rules: &Rules, remote: &[Remote], uploads: &[(String, u64)]) -> Result<()> {
+    let mut sizes: BTreeMap<&str, u64> = remote.iter().filter(|r| !r.deleted).map(|r| (r.name.as_str(), r.size)).collect();
+    for (name, size) in uploads {
+        sizes.insert(name, *size);
+    }
+    let count = sizes.len() as u64;
+    let total: u64 = sizes.values().sum();
+    if let Some(max) = rules.max_files.filter(|max| count > *max) {
+        bail!("that would be {count} files on Steam Cloud; the game allows {max}");
+    }
+    if let Some(quota) = rules.quota.filter(|quota| total > *quota) {
+        bail!("that would be {total} bytes on Steam Cloud; the game allows {quota}");
+    }
+    Ok(())
+}
+
+/// Where Cloud's copy of a file goes in a snapshot folder, e.g. WinAppDataLocalLow/Company/Game/save.dat.
+fn snapshot_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.replace('\\', "/");
+    let rest = match name.strip_prefix('%') {
+        Some(after) => after.replacen('%', "/", 1),
+        None => gbe_name(&name),
+    };
+    safe_join(dir, &rest)
+}
+
+/// Now as "YYYY-MM-DD_HH-MM-SS", like save backups.
+fn stamp() -> Result<String> {
+    let out = Command::new("date").arg("+%Y-%m-%d_%H-%M-%S").output()?;
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+}
+
 /// The one file in a zip.
 fn unzip(raw: &[u8]) -> Result<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(raw))?;
@@ -662,6 +935,13 @@ fn local(path: &Path) -> Result<Option<(String, u64)>> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Result<Vec<u8>> {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
+        bail!("bad hex {text}");
+    }
+    (0..text.len()).step_by(2).map(|i| Ok(u8::from_str_radix(&text[i..i + 2], 16)?)).collect()
 }
 
 /// A Unix time as local "YYYY-MM-DD HH:MM".
@@ -804,6 +1084,7 @@ mod tests {
                 bare: "save".into(),
                 sha: "aa".into(),
                 time,
+                size: 1,
                 deleted: false,
             }),
             local_time,
@@ -834,6 +1115,55 @@ mod tests {
     }
 
     #[test]
+    fn after_a_run_the_winning_side_takes_every_difference() {
+        let files = [
+            file(Status::New, 1, None),
+            file(Status::CloudChanged, 1, Some(1)),
+            file(Status::LocalChanged, 1, Some(1)),
+            file(Status::LocalOnly, 1, Some(1)),
+            file(Status::Conflict, 1, Some(1)),
+            file(Status::Same, 1, Some(1)),
+            file(Status::Deleted, 1, None),
+            file(Status::Unknown, 1, None),
+        ];
+        let (up, down) = sides(&files);
+        let statuses = |list: Vec<&CloudFile>| list.iter().map(|f| f.status).collect::<Vec<_>>();
+        assert_eq!(statuses(up), [Status::CloudChanged, Status::LocalChanged, Status::LocalOnly, Status::Conflict]);
+        assert_eq!(statuses(down), [Status::New, Status::CloudChanged, Status::LocalChanged, Status::Conflict]);
+    }
+
+    #[test]
+    fn upload_waits_until_cloud_changes_are_downloaded() {
+        let files = [file(Status::LocalChanged, 1, Some(1)), file(Status::CloudChanged, 1, Some(1))];
+        let Err(err) = choose_upload("haiku", &files) else { panic!("upload went ahead") };
+        assert!(err.to_string().contains("--download"), "{err}");
+    }
+
+    fn remote(name: &str, size: u64, deleted: bool) -> Remote {
+        Remote { name: name.into(), bare: name.into(), sha: "aa".into(), time: 1, size, deleted }
+    }
+
+    #[test]
+    fn uploads_stay_within_the_games_limits() {
+        let rules = Rules { files: Vec::new(), quota: Some(100), max_files: Some(2) };
+        let cloud = [remote("a", 40, false), remote("b", 40, false), remote("gone", 90, true)];
+        // Replacing a file counts its new size, not both; deleted files don't count.
+        assert!(check_limits(&rules, &cloud, &[("a".into(), 60)]).is_ok());
+        assert!(check_limits(&rules, &cloud, &[("a".into(), 61)]).unwrap_err().to_string().contains("allows 100"));
+        assert!(check_limits(&rules, &cloud, &[("c".into(), 1)]).unwrap_err().to_string().contains("allows 2"));
+        assert!(check_limits(&Rules::default(), &cloud, &[("c".into(), 1000)]).is_ok());
+    }
+
+    #[test]
+    fn snapshots_keep_the_cloud_folder_layout() {
+        let dir = Path::new("/snap");
+        let path = |name: &str| snapshot_path(dir, name).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(path("%WinAppDataLocalLow%Co/Game/save.dat").unwrap(), "/snap/WinAppDataLocalLow/Co/Game/save.dat");
+        assert_eq!(path("slot:1.sav").unwrap(), "/snap/slot.COLON.1.sav");
+        assert!(path("%WinAppDataLocal%../../escape").is_none());
+    }
+
+    #[test]
     fn baseline_round_trips_through_yaml() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cloud/haiku.yml");
@@ -843,6 +1173,7 @@ mod tests {
             bare: "001.haiku".into(),
             sha: "aa".into(),
             time: 1,
+            size: 1,
             deleted: false,
         }];
         let base = baseline(42, &remote);
@@ -872,5 +1203,8 @@ mod tests {
     #[test]
     fn hex_is_lowercase_and_padded() {
         assert_eq!(hex(&[0x0a, 0xff]), "0aff");
+        assert_eq!(unhex("0aff").unwrap(), [0x0a, 0xff]);
+        assert!(unhex("0af").is_err());
+        assert!(unhex("zz").is_err());
     }
 }

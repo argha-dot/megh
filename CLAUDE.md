@@ -22,6 +22,26 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
   - The only async code: it runs its own tokio runtime (`block_on`); everything else stays sync.
   - Installs: `pick_depots` (Windows, 64-bit preferred, no DLC/redists), `launch_option` (exe + args from the app info), then `install::register`.
   - `megh install steam:<appid>` is the same as `megh steam install <appid>` (`parse_target`).
+  - Depot keys are fetched up front; depots not in the license (duplicates for other packages) are skipped.
+  - steamroom sends no heartbeats, so `keep_alive` sends one every 9s during downloads, or Steam drops the connection ("Broken pipe").
+  - `session(f)`: runs `f` on one logged-in connection; other modules use it for Steam calls.
+- `src/steam_cloud.rs`: Steam Cloud saves.
+  - `megh run` syncs Steam games: `pull` before launch, `push_after_run` after the game exits.
+    - After the run it waits for the prefix's wineserver (the game may still be writing saves), and uploads even after an error exit.
+    - Only this Mac changed: uploads without asking. Only Cloud changed: left for the next run's pull.
+    - Both changed: one whole-game question; the winner takes every differing file (`sides`).
+  - `megh steam cloud <game>` lists Cloud vs this Mac; `--download` / `--upload` are manual, for testing.
+  - Upload (`push`): one batch (`BeginAppUploadBatch` → per file `ClientBeginFileUpload`, curl the blocks, `ClientCommitFileUpload` → `CompleteAppUploadBatchBlocking`).
+    - Refuses while Cloud has undownloaded changes; never deletes Cloud files; checks the game's `maxnumfiles`/`quota`.
+    - Cloud's copies of replaced files are saved to `cloud/<slug>/<timestamp>/` first (not under `saves/`: `list_backups` treats every folder there as a backup).
+    - Keep-cloud on a conflict downloads Cloud's copy. Machine name sent is "megh", never the Mac's name.
+  - A conflict is settled for the whole game (keep cloud / keep local / quit), showing both timestamps. A Cloud error never blocks a launch.
+  - Cloud names are `%WinAppDataLocalLow%path/file`; `local_path` maps the token to the prefix user folder. Bare names go to the emulator's `GSE Saves/<appid>/remote/`.
+  - Steam accepts the full `%Token%…` name for file requests.
+  - The last sync (change number + SHA-1s) tells which side changed; with no sync, differing files are a conflict.
+  - Cloud rules come from the app info `ufs` section (Windows roots only); local files matching them but not on Cloud show as "only here".
+  - Other platforms' Cloud files (e.g. `%MacAppSupport%`) are "unknown folder" and left alone.
+  - Downloads go to `<file>.megh-part`, are checked against Steam's SHA-1, and only replace saves once all succeed. Saves are backed up first.
 - `src/steam_emu.rs`: Steam API emulator (gbe_fork); `prepare` runs on every `megh run` of a game with a `steam_app_id`.
   - Swaps each `steam_api(64).dll` in the game folder for the emulator's; Steam's is kept as `<name>.orig`.
   - Writes `steam_settings/` next to it: `steam_interfaces.txt` (regenerated from the original DLL), `steam_appid.txt` and `configs.user.ini` (only if missing, so hand edits stay).
@@ -45,6 +65,8 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
   - Steam games keep steamroom's `.DepotDownloader/` (installed manifests), needed for future updates.
 - `prefixes/<slug>/`: one Wine prefix per game.
 - `saves/<slug>/<timestamp>/`: backups (keep 1), mirrored as `prefix/...` and `game/...`.
+- `cloud/<slug>.yml`: last Steam Cloud sync (change number, Cloud file name → SHA-1).
+- `cloud/<slug>/<timestamp>/`: Cloud's copies of files an upload replaced (all kept; save files are small).
 - `cache/ludusavi-manifest.yaml`: re-downloaded when over 7 days old.
 - `steam.yml`: logged-in Steam account name and Steam ID (no secrets).
   - The refresh token is in the macOS Keychain (service `megh-steam`, account = Steam username). Passwords are never stored.
@@ -70,7 +92,7 @@ Inspired by GameNative (Android). GPL-3.0-only. The README is the owner's; don't
 - `Read access denied for device Z:\` warnings are harmless.
 - Steam games that ship `steam_api(64).dll` fail without Steam running (e.g. Shogun Showdown: black screen).
   - Unity's `Player.log` shows `SteamAPI_Init() failed`; DRM-free ones (Undertale) just run.
-  - The fix is the gbe_fork emulator (`steam_emu.rs`); not yet confirmed on Shogun Showdown.
+  - The fix is the gbe_fork emulator (`steam_emu.rs`); confirmed on Shogun Showdown.
   - Its saves go to `<winAppData>/GSE Saves/<appid>`; Ludusavi's Steam Cloud (`<storeUserId>`) paths are skipped.
 
 ## Conventions
