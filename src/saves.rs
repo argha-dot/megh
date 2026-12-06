@@ -214,15 +214,20 @@ fn backups_dir(slug: &str) -> Result<PathBuf> {
 
 /// Copies existing saves to saves/<slug>/<timestamp>/, keeping the newest few.
 pub fn backup(slug: &str, game: &Game, prefix: &Path) -> Result<()> {
-    if let Some(dest) = backup_into(&backups_dir(slug)?, game, prefix)? {
+    backup_with(slug, game, prefix, &[])
+}
+
+/// Like `backup`, plus `extra` files in the prefix or game folder (e.g. ones about to be overwritten).
+pub fn backup_with(slug: &str, game: &Game, prefix: &Path, extra: &[PathBuf]) -> Result<()> {
+    if let Some(dest) = backup_into(&backups_dir(slug)?, game, prefix, extra)? {
         println!("Backed up saves to {}", dest.display());
     }
     Ok(())
 }
 
 /// Returns the new backup folder, or None if there was nothing to save.
-fn backup_into(dir: &Path, game: &Game, prefix: &Path) -> Result<Option<PathBuf>> {
-    let mut found = Vec::new();
+fn backup_into(dir: &Path, game: &Game, prefix: &Path, extra: &[PathBuf]) -> Result<Option<PathBuf>> {
+    let mut found = extra.to_vec();
     for template in &game.saves {
         found.extend(resolve(template, game, prefix)?);
     }
@@ -508,7 +513,7 @@ Empty:
         write(&install.join("saves/slot1.sav"), "slot");
 
         let backups = tmp.path().join("backups");
-        let dest = backup_into(&backups, &g, &old).unwrap().unwrap();
+        let dest = backup_into(&backups, &g, &old, &[]).unwrap().unwrap();
         assert!(dest.join("prefix/drive_c/users/alice/AppData/Local/Forager/saveData0/Data.cin").is_file());
 
         // Restore into a GPTK prefix (user "crossover") after a reinstall.
@@ -531,7 +536,7 @@ Empty:
 
         let backups = tmp.path().join("backups");
         fs::create_dir_all(backups.join("2000-01-01_00-00-00")).unwrap();
-        let dest = backup_into(&backups, &g, &prefix).unwrap().unwrap();
+        let dest = backup_into(&backups, &g, &prefix, &[]).unwrap().unwrap();
 
         let left = list_backups(&backups).unwrap();
         assert_eq!(left.len(), KEEP_BACKUPS);
@@ -544,8 +549,20 @@ Empty:
         let prefix = fake_prefix(tmp.path(), "crossover");
         let g = game(tmp.path().join("games/x"), &["<winAppData>/X"]);
         let backups = tmp.path().join("backups");
-        assert!(backup_into(&backups, &g, &prefix).unwrap().is_none());
+        assert!(backup_into(&backups, &g, &prefix, &[]).unwrap().is_none());
         assert!(!backups.exists());
+    }
+
+    #[test]
+    fn backup_includes_extra_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = fake_prefix(tmp.path(), "crossover");
+        let file = prefix.join("drive_c/users/crossover/AppData/LocalLow/Co/Game/001.sav");
+        write(&file, "slot");
+        let g = game(tmp.path().join("games/x"), &[]);
+        let dest = backup_into(&tmp.path().join("backups"), &g, &prefix, &[file]).unwrap().unwrap();
+        let saved = dest.join("prefix/drive_c/users/crossover/AppData/LocalLow/Co/Game/001.sav");
+        assert_eq!(fs::read_to_string(saved).unwrap(), "slot");
     }
 
     fn unity_game(dir: &Path, app_info: &str) -> PathBuf {

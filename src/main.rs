@@ -105,8 +105,13 @@ enum SteamCommand {
         #[arg(long = "runtime", value_name = "ID")]
         runtime_id: Option<String>,
     },
-    /// List an installed game's Steam Cloud files and where they'd go (read-only)
-    Cloud { game: String },
+    /// Compare an installed game's Steam Cloud files with this Mac
+    Cloud {
+        game: String,
+        /// Download them (asks first; a conflict is settled for the whole game)
+        #[arg(long)]
+        download: bool,
+    },
 }
 
 /// ~/Library/Application Support/megh
@@ -202,7 +207,7 @@ fn main() -> Result<()> {
                 runtime::check_rosetta()?;
                 steam::install(app_id, runtime_id.as_deref())
             }
-            SteamCommand::Cloud { game } => steam_cloud::list(&game),
+            SteamCommand::Cloud { game, download } => steam_cloud::cloud(&game, download),
         },
         Command::Saves { game, restore, refresh } => {
             let mut library = Library::load()?;

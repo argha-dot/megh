@@ -212,13 +212,17 @@ pub fn account() -> Result<Option<(String, u64)>> {
 
 /// Calls one Steam service method with the saved login, e.g. "Cloud.GetAppFileChangelist#1".
 pub fn call<R: Message + Default>(method: &str, request: &impl Message) -> Result<R> {
+    session(async |client| Ok(client.call_service_method(method, &request.encode_to_vec()).await?.decode()?))
+}
+
+/// Runs `f` on one connection, logged in with the saved login.
+pub fn session<T>(f: impl AsyncFnOnce(&SteamClient<LoggedIn>) -> Result<T>) -> Result<T> {
     let (account, token) = saved()?;
     block_on(async {
         let client = connect(&account, token)
             .await
             .context("saved login failed; run: megh steam login")?;
-        let reply = client.call_service_method(method, &request.encode_to_vec()).await?;
-        anyhow::Ok(reply.decode()?)
+        f(&client).await
     })?
 }
 
