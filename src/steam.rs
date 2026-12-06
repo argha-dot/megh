@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -19,7 +20,8 @@ use steamroom::cdn::server::CdnServer;
 use steamroom::cdn::{CdnClient, CdnServerPool};
 use steamroom::client::{LoggedIn, SteamClient};
 use steamroom::depot::manifest::DepotManifest;
-use steamroom::depot::{AppId, CellId};
+use steamroom::depot::{AppId, CellId, DepotKey};
+use steamroom::error::ConnectionError;
 use steamroom::generated::{CPlayerGetOwnedGamesRequest, CPlayerGetOwnedGamesResponse};
 use steamroom::types::key_value::{KeyValue, KvValue};
 use steamroom_client::depot_config::DepotConfig;
@@ -40,6 +42,8 @@ const KEYCHAIN_SERVICE: &str = "megh-steam";
 /// Shown in the Steam account's list of devices.
 const DEVICE_NAME: &str = "megh";
 const GUARD_TRIES: usize = 3;
+/// Steam drops a login connection that goes quiet, e.g. during a long depot download.
+const HEARTBEAT: Duration = Duration::from_secs(9);
 
 /// Who's logged in.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -318,10 +322,25 @@ async fn download(account: &Account, token: String, app_id: AppId, games: &Path)
     }
     let (exe, args) = launch_option(&details.key_values).context("no Windows launch option in the app info")?;
 
-    let total = |size: fn(&DepotManifestInfo) -> Option<u64>| depots.iter().filter_map(|(_, m)| size(m)).sum();
+    // Some games list copies of a depot for other packages; only the owned ones give a key.
+    let mut owned = Vec::new();
+    for (depot, manifest) in depots {
+        match client.get_depot_decryption_key(depot.id, app_id).await {
+            Ok(key) => owned.push((depot, manifest, key)),
+            Err(steamroom::Error::Connection(ConnectionError::DepotAccessDenied(_))) => {
+                println!("Skipping depot {}: not in your license.", depot.id.0);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if owned.is_empty() {
+        bail!("{name}: your account has access to none of its Windows depots");
+    }
+
+    let total = |size: fn(&DepotManifestInfo) -> Option<u64>| owned.iter().filter_map(|(_, m, _)| size(m)).sum();
     println!(
         "{name} ({app_id}): {} depot(s), {} download, {} on disk",
-        depots.len(),
+        owned.len(),
         fmt_size(total(|m| m.download_size)),
         fmt_size(total(|m| m.size))
     );
@@ -338,9 +357,9 @@ async fn download(account: &Account, token: String, app_id: AppId, games: &Path)
     if servers.is_empty() {
         bail!("Steam returned no download servers");
     }
-    for (i, (depot, manifest)) in depots.iter().enumerate() {
-        let label = format!("Depot {}/{} ({})", i + 1, depots.len(), depot.id.0);
-        download_depot(&client, app_id, depot, manifest, &servers, &staging, &label)
+    for (i, picked) in owned.iter().enumerate() {
+        let label = format!("Depot {}/{} ({})", i + 1, owned.len(), picked.0.id.0);
+        download_depot(&client, app_id, picked, &servers, &staging, &label)
             .await
             .context("download stopped; run the same command again to resume")?;
     }
@@ -366,14 +385,12 @@ async fn download(account: &Account, token: String, app_id: AppId, games: &Path)
 async fn download_depot(
     client: &SteamClient<LoggedIn>,
     app_id: AppId,
-    depot: &Depot,
-    manifest: &DepotManifestInfo,
+    (depot, manifest, key): &(&Depot, &DepotManifestInfo, DepotKey),
     servers: &[CdnServer],
     dir: &Path,
     label: &str,
 ) -> Result<()> {
     let (depot_id, manifest_id) = (depot.id, manifest.manifest_id);
-    let key = client.get_depot_decryption_key(depot_id, app_id).await?;
     // Both are optional: old manifests have no request code, public depots need no CDN token.
     let request_code = client
         .get_manifest_request_code(app_id, depot_id, manifest_id, Some(BRANCH), None)
@@ -395,11 +412,11 @@ async fn download_depot(
     let bytes = unzip_manifest(&raw)?;
     let mut files = DepotManifest::parse(&bytes)?;
     if files.filenames_encrypted {
-        files.decrypt_filenames(&key)?;
+        files.decrypt_filenames(key)?;
     }
 
     let mut config = DepotConfig::load(dir);
-    config.set_installing(depot_id, manifest_id, &key);
+    config.set_installing(depot_id, manifest_id, key);
     config.save(dir)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let job = DepotJob::builder()
@@ -410,16 +427,32 @@ async fn download_depot(
         .event_sender(tx)
         .build()?;
     let progress = tokio::spawn(show_progress(rx, label.to_string()));
-    let result = job.download(&files, Arc::new(CdnChunkFetcher::new(cdn, pool, cdn_token))).await;
+    let fetcher = Arc::new(CdnChunkFetcher::new(cdn, pool, cdn_token));
+    let result = tokio::select! {
+        result = job.download(&files, fetcher) => result,
+        never = keep_alive(client) => match never {},
+    };
     // The job holds the sender; dropping it ends the progress task.
     drop(job);
     let _ = progress.await;
     result.map_err(|e| anyhow!("{e}"))?;
 
     DepotConfig::save_manifest_decompressed(dir, depot_id, manifest_id, &bytes)?;
-    config.set_installed(depot_id, manifest_id, &key);
+    config.set_installed(depot_id, manifest_id, key);
     config.save(dir)?;
     Ok(())
+}
+
+/// Heartbeats so Steam keeps the login connection open while chunks download.
+/// - Never returns; if sending fails, the next Steam call reports the lost connection.
+async fn keep_alive(client: &SteamClient<LoggedIn>) -> Infallible {
+    let mut every = tokio::time::interval(HEARTBEAT);
+    loop {
+        every.tick().await;
+        if client.send_heartbeat().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
 }
 
 /// "<label>: 45% (1.2 GB / 2.7 GB)" on one line, redrawn as chunks arrive.
